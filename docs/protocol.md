@@ -46,6 +46,7 @@ PRK = scrypt(OTP, salt = "gc1|" + name, n = 2^14, r = 8, p = 1, dklen = 32)   # 
    - `proof = base64(HMAC(PRK, "pair" | name | cnonce))`
    - `info.ttl_s`: the inactivity timeout the human chose (`0` = no limit; see section 8)
    - `info.max_lifetime_s`: the hard cap on the total session lifetime (`0` = no cap)
+   - `info.offline_grace_s`: how long the relay keeps the session without a poll (`0` = no limit, so only the TTL and maximum lifetime end it; absent or invalid = 600)
    - `info.remote_approval`, `info.remote_admin`: whether the approval page is enabled (section 11); `info.mode` and `info.version` are informational
    - `info.temp_dir`: the private session temporary directory, allowed alongside `workdir` and removed on normal shutdown
    - in every `HMAC(K, a | b | c)`, `|` is the literal byte `0x7c` between the parts, and nonces are used in their transmitted base64 text form
@@ -129,7 +130,8 @@ Each has `id` (request id), `mseq` (strictly increasing per session) and `type`.
 - **One in-flight request** per satellite. A second request while one is running gets `busy` at once (no hidden queue).
 - Body max 256 KB; output cap per request 1 MB; file read cap 1 MB; default timeout 120 s, maximum 1 h.
 - Session TTL (default 2 h) is an **inactivity timeout**: every human approval (terminal or phone) resets the remaining time to the TTL; denials, policy or mode auto-allows and agent activity do not. `/extend` at the satellite adds time. The maximum lifetime (default 12 h) is a hard cap that neither approvals nor `/extend` can raise; with `ttl` 0 (no inactivity limit) it still applies. Both are enforced on both sides.
-- No poll for 60 s marks the satellite offline; after 10 minutes the session ends. A request for an offline satellite is refused at once.
+- No poll for 60 s marks the satellite offline; after the satellite's `info.offline_grace_s` (10 minutes if it sent none) the session ends. A request for an offline satellite is refused at once.
+- During a network outage the satellite retries the same request (same `seq` and body) with backoff up to 15 s until the relay answers or its offline grace runs out. It retries connection errors, incomplete responses, `408`, `429`, `502`, `503`, `504`, and `200`/`204` answers without an `X-GC-Mac` header (a captive portal or proxy page). A response whose MAC is present but does not verify still stops the session, and other errors (for example `404` after a relay restart) are not retried.
 - Ending: `end` from the relay (MCP tool `end_session`), `bye` from the satellite, TTL or maximum lifetime expiry, or Ctrl-C at the satellite. The satellite exits in all cases.
 
 ## 9. HTTP status codes

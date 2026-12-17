@@ -15,7 +15,7 @@ PAIRING_TIMEOUT = 120       # seconds
 MAX_PENDING_PAIRINGS = 256
 OTP_MAX_FAILURES = 3
 OFFLINE_AFTER = 60          # no poll for this long: offline
-SESSION_DROP_AFTER = 600    # no poll for this long: session ends
+SESSION_DROP_AFTER = 600    # no poll for this long: session ends (unless the satellite chose its own grace)
 MAX_BODY = 256 * 1024
 OUTPUT_CAP = 1024 * 1024
 DEFAULT_TIMEOUT = 120
@@ -71,12 +71,14 @@ class Req:
 
 
 class Session:
-    def __init__(self, name, sid, k_s2r, k_r2s, fingerprint, info, ttl, now, max_lifetime=0):
+    def __init__(self, name, sid, k_s2r, k_r2s, fingerprint, info, ttl, now, max_lifetime=0,
+                 offline_grace: Optional[int] = SESSION_DROP_AFTER):
         self.name, self.id, self.k_in, self.k_out = name, sid, k_s2r, k_r2s
         self.fingerprint = fingerprint
         self.info = info
         self.created = now
         self.ttl = ttl or None
+        self.offline_grace = offline_grace  # seconds without a poll before the session ends; None: no limit
         self.hard_end: Optional[float] = None if not max_lifetime else now + max_lifetime
         self.expires: Optional[float] = None if not ttl else now + ttl
         if self.expires is not None and self.hard_end is not None:
@@ -98,6 +100,13 @@ class Session:
         self.log: List[dict] = []
         self.ended = False
         self.end_reason: Optional[str] = None
+
+
+def _fmt_duration(seconds: int) -> str:
+    for unit, n in (("hour", 3600), ("minute", 60)):
+        if seconds >= n and seconds % n == 0:
+            return "%d %s%s" % (seconds // n, unit, "" if seconds == n else "s")
+    return "%d seconds" % seconds
 
 
 def _clip(v, n=200):
@@ -217,12 +226,15 @@ class Hub:
         ttl = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0 else 0
         max_life = info.get("max_lifetime_s")
         max_life = max_life if isinstance(max_life, int) and not isinstance(max_life, bool) and max_life > 0 else 0
+        grace = info.get("offline_grace_s", SESSION_DROP_AFTER)    # absent: a satellite from before the option
+        grace = grace if isinstance(grace, int) and not isinstance(grace, bool) and grace >= 0 else SESSION_DROP_AFTER
         clean = {k: _clip(info.get(k)) for k in ("os", "user", "workdir", "temp_dir", "pyver", "mode", "version")}
         clean["caps"] = [_clip(c, 30) for c in info.get("caps", [])[:20]] if isinstance(info.get("caps"), list) else []
-        s = Session(name, sid, k_s2r, k_r2s, fp, clean, ttl, now, max_life)
+        s = Session(name, sid, k_s2r, k_r2s, fp, clean, ttl, now, max_life, grace or None)
         self.sessions[name] = s
         self.by_id[sid] = s
-        self.log(s, "session_start", ttl_s=ttl or None, max_lifetime_s=max_life or None)
+        self.log(s, "session_start", ttl_s=ttl or None, max_lifetime_s=max_life or None,
+                 offline_grace_s=grace or None)
         await self.notify()
         return 200, {"v": 1, "session": sid, "snonce": snonce, "ttl": ttl,
                      "sproof": crypto.server_proof(prk, cnonce, snonce)}
@@ -242,8 +254,8 @@ class Hub:
             self.end(s, "maximum session lifetime reached (max-lifetime)")
         elif s.expires is not None and now >= s.expires:
             self.end(s, "session time expired (ttl)")
-        elif now - s.last_poll > SESSION_DROP_AFTER:
-            self.end(s, "satellite offline for 10 minutes")
+        elif s.offline_grace is not None and now - s.last_poll > s.offline_grace:
+            self.end(s, "satellite offline for %s" % _fmt_duration(s.offline_grace))
 
     def end(self, s: Session, reason: str):
         if s.ended:

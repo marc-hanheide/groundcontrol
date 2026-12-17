@@ -26,6 +26,7 @@ The satellite refuses to start without an interactive terminal on stdin, and ref
 | `--workdir DIR` | Working directory the agent may access alongside the session temporary directory. Symlinks and `..` are resolved before every check. The config directory is always off limits. |
 | `--ttl DURATION` | Inactivity timeout: `30m`, `2h`, `1d`; `inf`, `forever` or `0` for no inactivity limit. Every human approval resets it. Default `2h`. |
 | `--max-lifetime DURATION` | Hard cap on the total session lifetime that no approval or `/extend` can raise; `inf` for none. Default `12h`. |
+| `--offline-grace DURATION` | How long the session survives a network outage: the satellite keeps reconnecting and the relay keeps the session. `inf` waits until the TTL or maximum lifetime ends it. Default `30m`. |
 | `--remote-approval {off,on}` | Also allow answering requests from a phone on the relay's approval page (see [remote-approval.md](remote-approval.md)). Default `off`. |
 | `--remote-admin` | With `--remote-approval on`: the phone may also add session rules and start a `timed-auto` window. Default off. |
 | `--remote-auto-max DURATION` | Longest `timed-auto` window the phone may start. Default `1h`. |
@@ -40,7 +41,7 @@ The satellite refuses to start without an interactive terminal on stdin, and ref
 
 ## Lifetime
 
-The TTL is an inactivity timeout: every human approval (at the terminal or from the phone) resets the remaining time to the TTL. Denials, policy or mode auto-allows and agent activity do not. `--max-lifetime` is a hard cap on the total session lifetime; with `--ttl inf` there is no inactivity limit but the cap still applies. When either runs out the session ends and the satellite exits. The banner shows the inactivity time left and the absolute end, a warning appears before expiry, and the relay enforces both limits as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session. Each session has a private temporary directory under `/tmp` that the agent may use alongside the workdir. It is removed with its contents on normal shutdown; a crash or uncatchable termination may leave it behind.
+The TTL is an inactivity timeout: every human approval (at the terminal or from the phone) resets the remaining time to the TTL. Denials, policy or mode auto-allows and agent activity do not. `--max-lifetime` is a hard cap on the total session lifetime; with `--ttl inf` there is no inactivity limit but the cap still applies. When either runs out the session ends and the satellite exits. If the network or the relay drops out, the satellite keeps retrying and resumes when it is reachable again; the session ends only after `--offline-grace`. While the satellite is offline the agent's requests are refused, and a relay restart always ends the session. The banner shows the inactivity time left and the absolute end, a warning appears before expiry, and the relay enforces both limits as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session. Each session has a private temporary directory under `/tmp` that the agent may use alongside the workdir. It is removed with its contents on normal shutdown; a crash or uncatchable termination may leave it behind.
 
 ## Approval prompt
 

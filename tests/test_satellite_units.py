@@ -294,3 +294,79 @@ def test_transport_description():
     assert sat.describe_transport("http://100.64.1.2:5467")[1] is None        # Netbird / Tailscale range
     label, warn = sat.describe_transport("http://8.8.8.8:5467")
     assert label == "http (MAC only)" and warn
+
+
+class FakeStop:
+    """A stop event whose wait() advances a fake clock instead of sleeping."""
+
+    def __init__(self, clock):
+        self.clock = clock
+
+    def is_set(self):
+        return False
+
+    def wait(self, delay):
+        self.clock[0] += delay
+
+
+def relay_reply(ch, seq, path, status=200, payload=b'{"v": 1}', mac=None):
+    good = sat.message_mac(ch.k_in, ch.session, seq, "%d %s" % (status, path), payload)
+    return status, {"X-GC-Session": ch.session, "X-GC-Seq": str(seq), "X-GC-Mac": mac or good}, payload
+
+
+def outage_channel(monkeypatch, failures, offline_limit=1800):
+    clock = [1000.0]
+    monkeypatch.setattr(sat.time, "monotonic", lambda: clock[0])
+    warned, noted, sent = [], [], []
+    failures = list(failures)
+
+    def transport(url, method, body, headers, timeout):
+        sent.append((headers["X-GC-Seq"], body))
+        if failures:
+            f = failures.pop(0)
+            if isinstance(f, Exception):
+                raise f
+            return f
+        return relay_reply(ch, int(headers["X-GC-Seq"]), "/v1/event")
+    ch = sat.Channel("http://relay", "sid", b"o" * 32, b"i" * 32, FakeStop(clock), transport, warned.append,
+                     offline_limit, noted.append)
+    return ch, clock, warned, noted, sent
+
+
+def test_channel_rides_out_transient_failures(monkeypatch):
+    import http.client
+    failures = [OSError("network is unreachable"), http.client.IncompleteRead(b""),
+                (502, {}, b"bad gateway"), (503, {}, b""), (504, {}, b""),
+                (200, {}, b"<html>captive portal</html>")]           # no relay MAC: not from the relay
+    ch, clock, warned, noted, sent = outage_channel(monkeypatch, failures)
+    assert ch.call("event", "/v1/event", {"v": 1}) == (200, {"v": 1})
+    assert len(sent) == 7 and len(set(sent)) == 1          # same sequence number and body on every retry
+    assert warned and "stays open" in warned[0]
+    assert noted and "reachable again" in noted[0]
+
+
+def test_channel_gives_up_after_offline_grace(monkeypatch):
+    ch, clock, warned, noted, sent = outage_channel(monkeypatch, [OSError("down")] * 1000, offline_limit=120)
+    with pytest.raises(sat.Offline):
+        ch.call("event", "/v1/event", {"v": 1})
+    assert 120 < clock[0] - 1000 < 140
+
+
+def test_channel_without_offline_limit_keeps_retrying(monkeypatch):
+    ch, clock, warned, noted, sent = outage_channel(monkeypatch, [OSError("down")] * 600, offline_limit=None)
+    assert ch.call("event", "/v1/event", {"v": 1})[0] == 200
+    assert clock[0] - 1000 > 2 * 3600                       # survived a two-hour outage
+
+
+def test_channel_wrong_mac_is_never_retried(monkeypatch):
+    ch, clock, warned, noted, sent = outage_channel(monkeypatch, [])
+    ch.transport = lambda *a: relay_reply(ch, ch.seq["event"], "/v1/event", mac="forged")
+    with pytest.raises(sat.AuthFailure):
+        ch.call("event", "/v1/event", {"v": 1})
+
+
+def test_channel_relay_errors_are_not_retried(monkeypatch):
+    ch, clock, warned, noted, sent = outage_channel(monkeypatch, [(404, {}, b'{"message": "unknown session"}')])
+    with pytest.raises(sat.RelayError):
+        ch.call("event", "/v1/event", {"v": 1})
+    assert len(sent) == 1

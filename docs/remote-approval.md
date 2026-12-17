@@ -28,6 +28,7 @@ Options:
 | `--remote-auto-max DURATION` | Longest timed-auto window the phone may open. Default `1h`. |
 | `--ttl DURATION` | Inactivity timeout: every human approval (terminal or phone) resets it. Default `2h`. |
 | `--max-lifetime DURATION` | Hard cap on the whole session that no approval or `/extend` can raise. Default `12h`; `inf` for none. |
+| `--offline-grace DURATION` | How long the session survives a network outage before the relay ends it. Default `30m`; `inf` for no limit (the TTL and maximum lifetime still apply). |
 
 ## Security model
 

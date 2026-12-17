@@ -167,3 +167,30 @@ def test_pairing_cannot_complete_after_deadline_during_key_derivation(monkeypatc
     monkeypatch.setattr(asyncio, "to_thread", delayed_derivation)
     assert asyncio.run(h.complete_pairing("box", registration_id, nonce, proof, {}))[0] == 404
     assert not h.sessions
+
+
+@pytest.mark.parametrize("info, survives, ends_after", [
+    ({}, 590, 610),                                         # a satellite without the field: 10 minutes
+    ({"offline_grace_s": 1800}, 1790, 1810),
+    ({"offline_grace_s": 0}, 10 ** 6, None),                # no limit: only ttl and max lifetime end it
+    ({"offline_grace_s": "x"}, 590, 610),
+])
+def test_hub_offline_grace_chosen_by_satellite(info, survives, ends_after):
+    import asyncio
+    now = [1000.0]
+
+    async def scenario():
+        h = hubmod.Hub(clock=lambda: now[0])
+        name, registration_id, cn = "box", "a" * 32, crypto.b64(b"c" * 16)
+        assert h.register_pairing(name, registration_id)[0] == 200
+        otp = h.request_pairing(name)["otp"].replace("-", "")
+        proof = crypto.pair_proof(crypto.derive_prk(otp, name), name, cn)
+        assert (await h.complete_pairing(name, registration_id, cn, proof, info))[0] == 200
+        start = now[0]
+        now[0] = start + survives
+        assert h.get_session(name) is not None
+        if ends_after is not None:
+            now[0] = start + ends_after
+            assert h.get_session(name) is None
+            assert h.sessions[name].end_reason.startswith("satellite offline for ")
+    asyncio.run(scenario())
