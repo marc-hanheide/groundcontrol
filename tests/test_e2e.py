@@ -588,5 +588,7 @@ def test_satellite_survives_network_outage(server, make_satellite):
     assert r.thread.is_alive() and not r.sat.stop.is_set()
     down.clear()
     ok = server.call("exec", satellite="box", argv=["echo", "back"], reason="after the outage")
+    if ok["status"] == "queued":
+        ok = server.call("exec_status", id=ok["id"], wait=30)
     assert ok["status"] == "done" and ok["stdout"] == "back\n"
     assert server.hub.sessions["box"].offline_grace == sat.parse_duration(sat.DEFAULT_OFFLINE_GRACE)
