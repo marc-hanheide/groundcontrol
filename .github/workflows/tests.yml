@@ -1,0 +1,31 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e '.[dev]'
+      - run: pytest -q
+  satellite-py39:
+    # The satellite must stay standard library only and work on Python 3.9.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - run: python satellite/satellite.py --version
+      - run: python satellite/satellite.py --help > /dev/null
+      - run: python -c "import sys; sys.path.insert(0, 'satellite'); import satellite as s; p = s.Policy.from_text(s.DEFAULT_POLICY); assert len(p.rules) > 10"

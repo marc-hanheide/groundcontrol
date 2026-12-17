@@ -10,7 +10,7 @@ target machine                         Groundcontrol (one Python process)
 +---------------------+  SSH or Netbird tunnel
 ```
 
-- MCP server (FastMCP) and relay are one process; the relay is a set of HTTP routes on a dedicated port, with a configurable base path.
+- MCP server (FastMCP) and relay are one process and one port; the relay is a set of HTTP routes next to the MCP endpoint, with a configurable base path.
 - The satellite uses only the Python standard library (3.9+, Linux and macOS).
 - Transport is HTTP long-polling, so it works through any tunnel or proxy.
 
@@ -27,7 +27,12 @@ target machine                         Groundcontrol (one Python process)
 
 - `exec` (argv, `shell=False`): structural policy matching, auto-allow possible.
 - `shell` (string, `sh -c`): shown in full, never pattern-auto-allowed, only exact-string "always" or explicit approval.
-- Local policy file `~/.satellite/policy.toml` with allow, ask and deny rules; not reachable through the agent's file tools.
+- Local policy file `~/.groundcontrol/policy.toml` with allow, ask and deny rules; not reachable through the agent's file tools (the whole config directory is denied in path checks, even when the workdir contains it).
+- Modes (`--mode`): `ask` follows the policy and asks about everything else; `readonly-auto` also approves `read_file` and `list_dir` inside the workdir; `timed-auto` additionally approves other non-denied requests (never `shell`) during a window (`--auto-for`, default 15 minutes), then behaves like `ask`. Deny rules always win; the agent's `reason` is never used for a decision.
+- Prompt options: yes, no (with a reason for the agent), always this exact request (saved to the policy), pattern for this session (argv only), deny always, view detail.
+- The agent's free-text `reason` is displayed as "Agent says (unverified claim)" below the verbatim command, in a different style, sanitised and limited to 200 characters.
+- Audit log: `~/.groundcontrol/audit/YYYYMMDD-HHMMSS-<name>.jsonl`, append-only, one file per session, requests and decisions but never output or file contents. View with `satellite.py log`.
+- Lifetime: the satellite lives 2 hours by default (`--ttl`), warns before expiry, and exits when the session ends.
 - `write_file` shows a unified diff before approval.
 
 ## Pairing
@@ -50,7 +55,7 @@ One port (default 5467, configurable) with an optional URL prefix. The satellite
 
 ## Phases
 
-1. MVP: pairing, `exec` and `shell` with local approval, polling, output chunks, TTL, audit log.
-2. Policy rules, file verbs with diffs, path checks.
+1. MVP (implemented): pairing, `exec` and `shell` with local approval, polling, output chunks, TTL, audit log, policy rules, file verbs with diffs, path checks.
+2. Policy refinements.
 3. Hardening: HMAC everywhere, reconnect and resume, compose risk checks, redaction.
 4. Integration with the converse web app.
