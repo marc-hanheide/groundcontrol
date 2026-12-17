@@ -548,9 +548,13 @@ def test_page_assets_headers_and_not_mcp_tools(server):
 def test_push_subscription_allowlist_and_vapid_key(tmp_path):
     ok = {"endpoint": "https://fcm.googleapis.com/fcm/send/abc", "keys": {"p256dh": "B" * 87, "auth": "a" * 22}}
     assert valid_subscription(ok)["endpoint"] == ok["endpoint"]
+    chromium = dict(ok, endpoint="https://jmt17.google.com/fcm/send/abc")
+    assert valid_subscription(chromium) == chromium
     for endpoint in ("http://fcm.googleapis.com/x", "https://evil.example/x", "https://127.0.0.1/x",
                      "https://fcm.googleapis.com.evil.example/x", "https://u@fcm.googleapis.com/x",
-                     "https://fcm.googleapis.com:8443/x"):
+                     "https://fcm.googleapis.com:8443/x", "http://jmt17.google.com/x",
+                     "https://jmt17.google.com.evil.example/x", "https://jmt18.google.com/x",
+                     "https://u@jmt17.google.com/x", "https://jmt17.google.com:8443/x"):
         assert valid_subscription(dict(ok, endpoint=endpoint)) is None
     p = Pusher(tmp_path / "conf")
     assert p.enabled and len(base64.urlsafe_b64decode(p.public_key + "=")) == 65

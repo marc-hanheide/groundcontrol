@@ -17,7 +17,7 @@ log = logging.getLogger("groundcontrol.push")
 
 # Only these push services are contacted, so a stored subscription cannot make the server send
 # requests to arbitrary hosts (SSRF).  They cover Chrome/Android (FCM), Firefox, Safari/iOS and Edge.
-PUSH_HOST_SUFFIXES = ("fcm.googleapis.com", "push.services.mozilla.com", "push.apple.com",
+PUSH_HOST_SUFFIXES = ("fcm.googleapis.com", "jmt17.google.com", "push.services.mozilla.com", "push.apple.com",
                       "notify.windows.com")
 MAX_SUBSCRIPTIONS = 5
 

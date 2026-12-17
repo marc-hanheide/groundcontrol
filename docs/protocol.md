@@ -202,4 +202,4 @@ The token selects the session, so one client can serve several sessions by keepi
 
 The relay forwards accepted bodies to the satellite as relay messages through `poll` with the usual `mseq` (section 6): `approval{target, session, digest, decision, exp, nonce, mac, reason}`, `rule{session, rule, exp, nonce, mac}` and `mode{session, mode, duration_s, exp, nonce, mac}`. It only checks the token and the format; the satellite verifies everything else, so a compromised relay can withhold or delay answers but cannot produce a valid approval.
 
-Push notifications carry no request details, only `{title, body}` naming the satellite; the client fetches the details through the routes above. Subscription endpoints are limited to the push services of the major browsers.
+Push notifications carry no request details, only `{title, body}` naming the satellite; the client fetches the details through the routes above. Subscription endpoints are limited to HTTPS on `fcm.googleapis.com`, `jmt17.google.com`, `push.services.mozilla.com`, `push.apple.com`, `notify.windows.com`, or their subdomains, on the default port or port 443 and without embedded credentials.

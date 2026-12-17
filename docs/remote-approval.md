@@ -76,6 +76,14 @@ The server generates a VAPID key pair on first start and keeps the private key i
 
 Notifications carry no command text, only the satellite name ("devbox is waiting for your approval", plus the name as a separate field so that each satellite gets its own notification). **Enable notifications** applies to the current tab's session; enable it on each tab you want notifications for. Tapping a notification opens the page on that satellite's tab, which fetches the details over the authenticated API. Subscriptions are kept in memory for the session only and are only sent to the push services of the major browsers (Google FCM, Mozilla, Apple, Windows), so a subscription cannot make the server contact other hosts.
 
+Allowed push hosts are `fcm.googleapis.com`, `jmt17.google.com` (used by some
+Chromium browsers), `push.services.mozilla.com`, `push.apple.com`, and
+`notify.windows.com`, including their subdomains. Endpoints must use HTTPS on
+the default port or port 443, without embedded credentials. An older server may
+reject a browser subscription on `jmt17.google.com` with "invalid push
+subscription or push service not supported"; update the server and try
+**Enable notifications** again.
+
 Web push needs HTTPS (or `localhost`). Supported: Chrome on Android, Firefox, desktop browsers, and Safari on iOS and iPadOS 16.4 or later **only** when the page has been added to the Home Screen.
 
 How push is verified: the server side (key generation and storage, subscription validation, payload without command text) is covered by automated tests. Delivery needs real devices and push services, so it is verified manually: deploy behind HTTPS, start a satellite with `--remote-approval on`, enrol the phone, tap **Enable notifications** (on iOS from the Home Screen web app), then send a request from the agent and check that the notification arrives and opens the page with the request. Do this on Android Chrome and on an iOS Home Screen web app after changes to the page, the service worker or `push.py`. Without notifications the page still updates live while it is open.
