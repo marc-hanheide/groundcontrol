@@ -19,8 +19,8 @@ jobs:
       - run: pip install -e '.[dev]'
       - run: pytest -q
   satellite-py39:
+    runs-on: ubuntu-24.04
     # The satellite must stay standard library only and work on Python 3.9.
-    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
