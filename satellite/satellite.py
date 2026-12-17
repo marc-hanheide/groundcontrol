@@ -14,6 +14,7 @@ Security summary (details in docs/design.md and docs/protocol.md):
 import argparse
 import base64
 import binascii
+import collections
 import difflib
 import fnmatch
 import getpass
@@ -53,7 +54,11 @@ except ImportError:  # pragma: no cover - exercised through parse_toml_subset in
 __version__ = "0.1.0"
 
 PROTOCOL = 1
-DEFAULT_TTL = "2h"
+DEFAULT_TTL = "2h"              # inactivity timeout: every human approval resets it
+DEFAULT_MAX_LIFETIME = "12h"    # hard cap on the whole session; no approval can raise it
+DISPLAY_CAP = 48 * 1024         # approval text sent to the phone; above this the phone may only deny
+REMOTE_EXP_MAX = 900            # a signed remote message may be valid for at most 15 minutes
+REMOTE_SKEW = 60                # tolerated clock difference between phone and satellite
 # Output chunk per event.  The protocol allows 64 KB; 32 KB keeps the base64 event body under 64 KB,
 # above which some servers (uvicorn) pause reading and add a 200 ms stall per request.
 CHUNK = 32 * 1024
@@ -224,6 +229,245 @@ def message_mac(key, session, seq, label, body):
     """
     head = ("gc1\n%s\n%d\n%s\n" % (session, seq, label)).encode()
     return b64(hmac.new(key, head + body, hashlib.sha256).digest())
+
+
+# ---------------------------------------------------------------------------------------------
+# Remote approval keys and signed messages (docs/remote-approval.md, docs/protocol.md section 11)
+# ---------------------------------------------------------------------------------------------
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def approver_keys(secret):
+    """Return (auth_token, sign_key) for the approver secret S (separate HMAC purposes).
+
+    The relay only ever learns SHA256(auth_token).  sign_key stays with the satellite and the
+    approval page; S itself never leaves this terminal except in the printed enrolment URL fragment.
+    """
+    auth = hmac.new(secret, b"gc1-approver-auth", hashlib.sha256).digest()
+    sign = hmac.new(secret, b"gc1-approver-sign", hashlib.sha256).digest()
+    return auth, sign
+
+
+def approval_mac(sign_key, session, request_id, digest, decision, exp, nonce):
+    return b64(hmac_bytes(sign_key, "gc1-approve", session, request_id, digest, decision, str(exp), nonce))
+
+
+def rule_mac(sign_key, session, rule_text, exp, nonce):
+    return b64(hmac_bytes(sign_key, "gc1-rule", session, rule_text, str(exp), nonce))
+
+
+def mode_mac(sign_key, session, mode, duration_s, exp, nonce):
+    return b64(hmac_bytes(sign_key, "gc1-mode", session, mode, str(duration_s), str(exp), nonce))
+
+
+def text_digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------
+# Minimal QR code encoder (byte mode, error correction M or L, versions 1 to 10)
+# ---------------------------------------------------------------------------------------------
+
+# Per version 1..10 (index 0 unused): EC codewords per block and number of blocks, for L and M.
+_QR_ECC = {"L": [0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18], "M": [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26]}
+_QR_BLOCKS = {"L": [0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4], "M": [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5]}
+_QR_FORMAT = {"L": 1, "M": 0}
+
+
+def _qr_raw_modules(ver):
+    n = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        k = ver // 7 + 2
+        n -= (25 * k - 10) * k - 55
+        if ver >= 7:
+            n -= 36
+    return n
+
+
+def _qr_data_codewords(ver, ecl):
+    return _qr_raw_modules(ver) // 8 - _QR_ECC[ecl][ver] * _QR_BLOCKS[ecl][ver]
+
+
+def _gf_mul(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _rs_remainder(data, degree):
+    div = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            div[j] = _gf_mul(div[j], root)
+            if j + 1 < degree:
+                div[j] ^= div[j + 1]
+        root = _gf_mul(root, 2)
+    rem = [0] * degree
+    for b in data:
+        f = b ^ rem.pop(0)
+        rem.append(0)
+        for i, c in enumerate(div):
+            rem[i] ^= _gf_mul(c, f)
+    return rem
+
+
+def _qr_penalty(m):
+    """Mask penalty score (rules 1 to 4 of ISO/IEC 18004)."""
+    n, score = len(m), 0
+    lines = ["".join("1" if v else "0" for v in row) for row in m]
+    lines += ["".join("1" if m[y][x] else "0" for y in range(n)) for x in range(n)]
+    for line in lines:
+        for run in re.findall(r"0{5,}|1{5,}", line):
+            score += len(run) - 2
+        padded = "0000" + line + "0000"
+        score += 40 * sum(padded.count(p) for p in ("10111010000", "00001011101"))
+    for y in range(n - 1):
+        for x in range(n - 1):
+            if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                score += 3
+    dark = sum(sum(1 for v in row if v) for row in m)
+    score += 10 * (abs(dark * 20 - n * n * 10) // (n * n))
+    return score
+
+
+def qr_matrix(data):
+    """Encode bytes as a QR code and return the module matrix (list of rows of bools, True = dark)."""
+    for ver in range(1, 11):
+        for ecl in ("M", "L"):
+            cap = _qr_data_codewords(ver, ecl)
+            if 4 + (8 if ver < 10 else 16) + 8 * len(data) <= cap * 8:
+                break
+        else:
+            continue
+        break
+    else:
+        raise ValueError("data too long for a QR code up to version 10")
+    bits = [0, 1, 0, 0]
+    bits += [(len(data) >> i) & 1 for i in range((8 if ver < 10 else 16) - 1, -1, -1)]
+    for byte in data:
+        bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, cap * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(words) < cap:
+        words.append(pad)
+        pad ^= 0xEC ^ 0x11
+    # split into blocks, add Reed-Solomon codewords, interleave
+    nblocks, ecc = _QR_BLOCKS[ecl][ver], _QR_ECC[ecl][ver]
+    raw = _qr_raw_modules(ver) // 8
+    nshort, short = nblocks - raw % nblocks, raw // nblocks
+    blocks, k = [], 0
+    for i in range(nblocks):
+        dat = words[k:k + short - ecc + (0 if i < nshort else 1)]
+        k += len(dat)
+        rem = _rs_remainder(dat, ecc)
+        blocks.append(dat + ([0] if i < nshort else []) + rem)
+    stream = [blk[i] for i in range(len(blocks[0])) for j, blk in enumerate(blocks)
+              if i != short - ecc or j >= nshort]
+    # function patterns
+    size = ver * 4 + 17
+    m = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+
+    def put(x, y, dark):
+        m[y][x], fn[y][x] = dark, True
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < size and 0 <= cy + dy < size:
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    if ver >= 2:
+        na = ver // 7 + 2
+        step = (ver * 8 + na * 3 + 5) // (na * 4 - 4) * 2
+        pos = sorted([size - 7 - i * step for i in range(na - 1)] + [6])
+        for i, ax in enumerate(pos):
+            for j, ay in enumerate(pos):
+                if (i, j) in ((0, 0), (0, na - 1), (na - 1, 0)):
+                    continue
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+
+    def put_format(mask):
+        d = _QR_FORMAT[ecl] << 3 | mask
+        rem = d
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        f = (d << 10 | rem) ^ 0x5412
+        bit = lambda i: (f >> i) & 1 == 1
+        for i in range(6):
+            put(8, i, bit(i))
+        put(8, 7, bit(6))
+        put(8, 8, bit(7))
+        put(7, 8, bit(8))
+        for i in range(9, 15):
+            put(14 - i, 8, bit(i))
+        for i in range(8):
+            put(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            put(8, size - 15 + i, bit(i))
+        put(8, size - 8, True)
+    put_format(0)
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        v = ver << 12 | rem
+        for i in range(18):
+            put(size - 11 + i % 3, i // 3, (v >> i) & 1 == 1)
+            put(i // 3, size - 11 + i % 3, (v >> i) & 1 == 1)
+    # data, in the zigzag order
+    i, right = 0, size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if (right + 1) & 2 == 0 else vert
+                if not fn[y][x] and i < len(stream) * 8:
+                    m[y][x] = (stream[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+    masks = (lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+             lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+             lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+             lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0)
+    best = None
+    for k, fmask in enumerate(masks):
+        cand = [[m[y][x] ^ (not fn[y][x] and fmask(x, y)) for x in range(size)] for y in range(size)]
+        m, saved = cand, m
+        put_format(k)
+        score = _qr_penalty(m)
+        if best is None or score < best[0]:
+            best = (score, [row[:] for row in m])
+        m = saved
+    return best[1]
+
+
+def qr_render(matrix, unicode_blocks=True, quiet=4):
+    """Render a QR matrix as text lines.
+
+    Unicode: two module rows per line with half blocks (dark modules in black on a white background,
+    so it scans on dark and light terminal themes; the caller adds the colour codes).
+    ASCII: '##' for dark and two spaces for light modules, one line per module row.
+    """
+    n = len(matrix)
+    get = lambda x, y: 0 <= x < n and 0 <= y < n and matrix[y][x]
+    rng = range(-quiet, n + quiet)
+    if not unicode_blocks:
+        return ["".join("##" if get(x, y) else "  " for x in rng) for y in rng]
+    chars = {(False, False): " ", (True, False): "▀", (False, True): "▄", (True, True): "█"}
+    return ["".join(chars[(bool(get(x, y)), bool(get(x, y + 1)))] for x in rng) for y in range(-quiet, n + quiet, 2)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -904,6 +1148,10 @@ class Request:
         self.cancelled = threading.Event()
         self.proc = None
         self.started = None
+        self.display = None       # remote approval: the satellite's own rendering and its SHA-256
+        self.digest = None
+        self.remote_ok = False
+        self.answer = None        # first answer wins (terminal or phone), set under Satellite._answer_lock
 
     def audit_fields(self):
         f = {"id": self.id, "type": self.type, "reason": self.reason}
@@ -951,6 +1199,48 @@ def make_diff(rel, old, new):
     return [l.rstrip("\n") for l in diff]
 
 
+def render_display(req, ctx, name, user):
+    """Plain-text rendering of a request for the approval page.
+
+    The phone signs SHA-256 of exactly the text it shows; the satellite compares that with the digest of
+    this, its own, rendering.  So any change by the relay (benign-looking text) makes an approval fail.
+    Everything that matters is included verbatim (control characters as escapes), nothing is abbreviated.
+    """
+    out = ["Satellite: %s" % name, "Request: %s" % req.id, "Type: %s" % req.type]
+    flagged = False
+    if req.type == "exec":
+        text, flagged = render_argv(req.argv)
+        out.append("Command (argv, no shell): %s" % text)
+        out.append("Arguments: %s" % json.dumps(req.argv))
+    elif req.type == "shell":
+        text, flagged = visible(req.command, keep_newlines=True)
+        out.append("Shell string (run with sh -c, shown in full):")
+        out += ["  " + l for l in text.split("\n")]
+    elif req.type == "get_policy":
+        out.append("Share the effective policy rules and mode")
+    else:
+        text, flagged = visible(req.path)
+        out.append("Path: %s" % text)
+    if flagged:
+        out.append("Warning: contains control characters, shown as escapes.")
+    if req.type in ("exec", "shell"):
+        out.append("Directory: %s" % visible(req.cwd)[0])
+        out.append("Timeout: %ds" % req.timeout_s)
+    if req.type == "read_file":
+        out.append("Range: offset %d, up to %d bytes" % (req.offset, req.max_bytes))
+    if req.type == "write_file":
+        out.append("Size: %d bytes, sha256 %s%s" % (len(req.content), req.sha256,
+                                                    ", creating directories" if req.create_dirs else ""))
+        out.append("Diff:")
+        out += ["  " + visible(l)[0] for l in ctx.get("diff", [])]
+    out.append("Runs as: %s" % user)
+    if ctx.get("note"):
+        out.append("Policy: %s" % ctx["note"])
+    out.append("Agent says (unverified claim, not used for decisions): %s"
+               % ('"%s"' % req.reason if req.reason else "(no reason given)"))
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------------------------------------
 # Approver (the pluggable decision function)
 # ---------------------------------------------------------------------------------------------
@@ -995,6 +1285,8 @@ class TerminalApprover:
                 return Decision(False, "user", "terminal closed")
             if line is None:
                 ui.say()
+                if req.answer is not None:
+                    return req.answer
                 if sat.should_abort(req):
                     return Decision(False, "agent" if req.cancelled.is_set() else "session",
                                     "cancelled" if req.cancelled.is_set() else "session ended")
@@ -1072,6 +1364,10 @@ class TerminalApprover:
         ui.say("  Runs as   %s" % sat.user)
         if ctx.get("note"):
             ui.say("  Policy    " + ui.dim(ctx["note"]))
+        if req.digest:
+            ui.say("  Phone     " + ui.dim("also sent to the approval page (digest %s); the first answer wins"
+                                         % req.digest[:12] if req.remote_ok else
+                                         "shown on the approval page, too long to approve there (deny only)"))
         ui.say()
         ui.say("  " + ui.c("yellow", "Agent says") + ui.dim(" (an unverified claim, not checked, not used for decisions):"))
         claim = '"%s"' % req.reason if req.reason else "(no reason given)"
@@ -1265,15 +1561,33 @@ def describe_transport(relay_url):
 # The satellite
 # ---------------------------------------------------------------------------------------------
 
+class _Reject(Exception):
+    """A remote (phone) message that is ignored; the reason is logged."""
+
+
 class Satellite:
     def __init__(self, relay, name, workdir, ttl=7200, mode="ask", policy=None, config_dir=DEFAULT_CONFIG_DIR,
                  ui=None, console=None, approver=None, auto_for=900, approval_timeout=120, transport=http_call,
-                 poll_hold=None, policy_path=None):
+                 poll_hold=None, policy_path=None, max_lifetime=12 * 3600, remote_approval=False,
+                 remote_admin=False, remote_auto_max=3600, clock=time.time):
         self.relay = relay.rstrip("/")
         self.name = name
         self.scope = Scope(workdir, config_dir)
         self.workdir = self.scope.workdir
-        self.ttl = ttl                      # seconds or None
+        self.ttl = ttl                      # inactivity timeout in seconds, or None
+        self.max_lifetime = max_lifetime    # hard cap in seconds, or None
+        if remote_admin and not remote_approval:
+            raise ValueError("--remote-admin requires --remote-approval on")
+        self.remote_approval = bool(remote_approval)
+        self.remote_admin = bool(remote_admin)
+        self.remote_auto_max = remote_auto_max
+        self.clock = clock                  # wall clock for the expiry of signed remote messages
+        self.enrol_url = None               # printed at the terminal only; never sent, never logged
+        self._sign_key = None
+        self._nonces = collections.OrderedDict()
+        self._answer_lock = threading.Lock()
+        self.pending_req = None             # the request waiting for a human answer
+        self.remote_auto_until = None       # timed-auto window opened from the phone (--remote-admin)
         self.mode = mode
         self.config_dir = os.path.expanduser(config_dir)
         self.policy_path = os.path.expanduser(policy_path) if policy_path else os.path.join(self.config_dir, "policy.toml")
@@ -1296,7 +1610,8 @@ class Satellite:
         self.cancelled_ids = set()
         self.current = None                  # Request being executed
         self.last_mseq = 0
-        self.expires = None                  # monotonic deadline or None
+        self.expires = None                  # monotonic inactivity deadline or None
+        self.hard_end = None                 # monotonic end of the maximum lifetime or None
         self.started = None
         self.auto_until = None
         self._warned = set()
@@ -1364,7 +1679,9 @@ class Satellite:
             "info": {"os": "%s %s" % (platform.system(), platform.release()), "user": self.user,
                      "workdir": self.workdir, "temp_dir": self.scope.temp_dir,
                      "pyver": platform.python_version(), "caps": CAPS,
-                     "ttl_s": self.ttl or 0, "mode": self.mode, "version": __version__},
+                     "ttl_s": self.ttl or 0, "max_lifetime_s": self.max_lifetime or 0, "mode": self.mode,
+                     "remote_approval": self.remote_approval, "remote_admin": self.remote_admin,
+                     "version": __version__},
             "proof": pair_proof(prk, self.name, cnonce)}).encode()
         try:
             status, _, data = self.transport(self.relay + "/v1/pair", "POST", body,
@@ -1392,13 +1709,36 @@ class Satellite:
         if isinstance(relay_ttl, int) and relay_ttl > 0 and (self.ttl is None or relay_ttl < self.ttl):
             self.ttl = relay_ttl
         self.started = time.monotonic()
+        self.hard_end = None if self.max_lifetime is None else self.started + self.max_lifetime
         self.expires = None if self.ttl is None else self.started + self.ttl
         if self.mode == "timed-auto":
             self.auto_until = self.started + self.auto_for
         self.audit.write("pair", name=self.name, relay=self.relay, ok=True, fingerprint=self.fingerprint)
         self.audit.write("session_start", name=self.name, workdir=self.workdir, mode=self.mode,
-                         ttl_s=self.ttl, user=self.user, relay=self.relay)
+                         ttl_s=self.ttl, max_lifetime_s=self.max_lifetime, user=self.user, relay=self.relay,
+                         remote_approval=self.remote_approval, remote_admin=self.remote_admin)
+        if self.remote_approval:
+            self._enrol()
         return self.fingerprint
+
+    def _enrol(self):
+        """Create the approver secret S and register SHA256(auth_token) with the relay.
+
+        S only appears in the enrolment URL fragment (browsers never send fragments) and in the QR
+        code, both printed at this terminal.  The relay learns neither S nor the signing key.
+        """
+        secret = secrets.token_bytes(16)
+        auth, self._sign_key = approver_keys(secret)
+        try:
+            self.chan.call("event", "/v1/event", {
+                "v": PROTOCOL, "id": "session", "kind": "approver_register",
+                "auth_hash": hashlib.sha256(auth).hexdigest(), "admin": self.remote_admin,
+                "auto_max_s": int(self.remote_auto_max or 0)}, attempts=3)
+        except (Offline, SessionGone, RelayError, AuthFailure) as e:
+            self.finish("could not register the approval page (%s)" % e, exit_code=1)
+            raise RelayError(0, "cannot register the approval page: %s" % e)
+        self.enrol_url = "%s/approve#%s" % (self.relay, b64url(secret))
+        self.audit.write("approver_register", admin=self.remote_admin, auto_max_s=self.remote_auto_max)
 
     # -- lifetime -------------------------------------------------------------------------------
 
@@ -1421,12 +1761,27 @@ class Satellite:
         self.scope.temp_identity = None
 
     def remaining(self):
-        return None if self.expires is None else max(0.0, self.expires - time.monotonic())
+        """Seconds until the session ends: inactivity deadline or the hard cap, whichever is first."""
+        ends = [e for e in (self.expires, self.hard_end) if e is not None]
+        return None if not ends else max(0.0, min(ends) - time.monotonic())
+
+    def lifetime_left(self):
+        return None if self.hard_end is None else max(0.0, self.hard_end - time.monotonic())
+
+    def touch(self):
+        """A human approval (terminal or phone): reset the inactivity timeout, never past the hard cap."""
+        if self.expires is not None:
+            self.expires = max(self.expires, time.monotonic() + self.ttl)
+            if self.hard_end is not None:
+                self.expires = min(self.expires, self.hard_end)
+            self._warned.clear()
 
     def extend(self, seconds):
         if self.expires is None:
             return False
         self.expires += seconds
+        if self.hard_end is not None:
+            self.expires = min(self.expires, self.hard_end)
         self._warned.clear()
         self.audit.write("extend", seconds=seconds, remaining_s=int(self.remaining()))
         try:
@@ -1440,14 +1795,17 @@ class Satellite:
         rem = self.remaining()
         if rem is None:
             return
+        capped = self.hard_end is not None and (self.expires is None or self.hard_end <= self.expires)
         if rem <= 0:
-            self.finish("session time expired (ttl)")
+            self.finish("maximum session lifetime reached (max-lifetime)" if capped
+                        else "session time expired (ttl, no approval in %s)" % fmt_duration(self.ttl))
             return
         for limit in (60, 300):
             if rem <= limit:
                 if limit not in self._warned:
                     self._warned.update(l for l in (60, 300) if l >= limit)
-                    self.ui.warn("session ends in %s. Type /extend 1h to prolong it." % fmt_duration(rem))
+                    self.ui.warn("session ends in %s%s" % (fmt_duration(rem), " (maximum lifetime)." if capped else
+                                 ". Approve a request or type /extend 1h to prolong it."))
                 break
 
     def should_abort(self, req=None):
@@ -1456,7 +1814,8 @@ class Satellite:
         rem = self.remaining()
         if rem is not None and rem <= 0:
             return True
-        return bool(req is not None and (req.cancelled.is_set() or req.id in self.cancelled_ids))
+        return bool(req is not None and (req.cancelled.is_set() or req.id in self.cancelled_ids
+                                         or req.answer is not None))
 
     def finish(self, reason, notify=True, exit_code=0):
         """End the session, once.  Kills a running command and says goodbye to the relay."""
@@ -1466,6 +1825,8 @@ class Satellite:
             self.end_reason = reason
             self.exit_code = exit_code
             self.stop.set()
+        self._sign_key = None               # session end invalidates the approver secret
+        self.enrol_url = None
         cur = self.current
         if cur is not None:
             cur.cancelled.set()
@@ -1515,6 +1876,8 @@ class Satellite:
         if t == "end":
             self.finish("ended by the agent (%s)" % sanitise_reason(m.get("reason", "")) if m.get("reason")
                         else "ended by the agent", notify=True)
+        elif t in ("approval", "rule", "mode"):
+            self._remote(m)
         elif t == "cancel":
             target = str(m.get("target", ""))
             self.cancelled_ids.add(target)
@@ -1524,6 +1887,119 @@ class Satellite:
                 self._kill(cur)
         else:
             self.inbox.put(m)
+
+    # -- remote approval (docs/remote-approval.md) -----------------------------------------------
+
+    def _remote(self, m):
+        """Verify a signed message from the approval page.  Runs in the poll thread.
+
+        The relay only carries these messages: they count only with a valid MAC under sign_key, which
+        the relay does not know.  Anything else is ignored and logged.
+        """
+        t = m.get("type")
+        target = str(m.get("target", ""))[:64]
+        try:
+            if not self.remote_approval or self._sign_key is None:
+                raise _Reject("remote approval is off")
+            if t == "approval":
+                self._remote_approval(m, target)
+            elif not self.remote_admin:
+                raise _Reject("remote admin is off (--remote-admin)")
+            elif t == "rule":
+                self._remote_rule(m)
+            else:
+                self._remote_mode(m)
+        except _Reject as e:
+            self.audit.write("remote_rejected", kind=t, id=target or None, reason=str(e))
+            self.ui.warn("ignored a %s message from the approval page: %s" % (t, e))
+            self.emit(target or "session", "remote_rejected", message_type=t, target=target or None, reason=str(e))
+
+    def _check_signed(self, m, fields):
+        """Common checks: session, expiry, nonce (single use) and the MAC.  Returns the nonce."""
+        if m.get("session") != self.session:
+            raise _Reject("wrong session")
+        exp, nonce, mac = m.get("exp"), m.get("nonce"), m.get("mac")
+        if isinstance(exp, bool) or not isinstance(exp, int):
+            raise _Reject("malformed expiry")
+        if not isinstance(nonce, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", nonce):
+            raise _Reject("malformed nonce")
+        if not isinstance(mac, str) or not hmac.compare_digest(fields(exp, nonce), mac):
+            raise _Reject("bad signature")
+        now = self.clock()
+        if now > exp + REMOTE_SKEW:
+            raise _Reject("expired")
+        if exp > now + REMOTE_EXP_MAX + REMOTE_SKEW:
+            raise _Reject("expiry too far in the future")
+        with self._answer_lock:
+            if nonce in self._nonces:
+                raise _Reject("replayed nonce")
+            self._nonces[nonce] = True
+            while len(self._nonces) > 4096:
+                self._nonces.popitem(last=False)
+        return nonce
+
+    def _remote_approval(self, m, target):
+        req = self.pending_req
+        if req is None or req.id != target or req.digest is None:
+            raise _Reject("no such pending request")
+        decision, digest = m.get("decision"), m.get("digest")
+        if decision not in ("approve", "deny"):
+            raise _Reject("malformed decision")
+        if not isinstance(digest, str) or not hmac.compare_digest(digest, req.digest):
+            # The phone signed different text from what this satellite will run (for example text
+            # altered by the relay).  Checked against our own rendering, never against the relay's.
+            raise _Reject("digest does not match the request shown at this terminal")
+        key = self._sign_key
+        self._check_signed(m, lambda exp, nonce: approval_mac(key, self.session, req.id, req.digest,
+                                                              decision, exp, nonce))
+        if decision == "approve" and not req.remote_ok:
+            raise _Reject("request too large to approve remotely")
+        reason = sanitise_reason(m.get("reason", "")) or "denied on the phone"
+        with self._answer_lock:
+            if req.answer is not None:
+                raise _Reject("already answered")
+            req.answer = Decision(True, "phone") if decision == "approve" else Decision(False, "phone", reason)
+        self.audit.write("remote_decision", source="phone", id=req.id, digest=req.digest,
+                         decision="allow" if decision == "approve" else "deny")
+
+    def _remote_rule(self, m):
+        text = m.get("rule")
+        if not isinstance(text, str) or len(text) > 8192:
+            raise _Reject("malformed rule")
+        key = self._sign_key
+        self._check_signed(m, lambda exp, nonce: rule_mac(key, self.session, text, exp, nonce))
+        try:
+            d = json.loads(text)
+            if not isinstance(d, dict):
+                raise ValueError("a rule is a JSON object")
+            rule = Rule(d, "phone")
+        except (ValueError, PolicyError) as e:
+            raise _Reject("invalid rule: %s" % e)
+        if rule.action == "allow":
+            if not rule.types <= set(_REQUEST_TYPES) - {"shell"} and rule.command is None:
+                raise _Reject("a shell allow rule needs the exact command string")
+            if "exec" in rule.types and (not rule.argv or rule.argv[0] in ("*", "?") or any(c in rule.argv[0] for c in "*?[")):
+                raise _Reject("an exec allow rule needs argv with a program name that is not a wildcard")
+        # Session only: never written to the policy file.  Deny rules still win (most restrictive).
+        self.policy.rules.append(rule)
+        self.audit.write("remote_rule", source="phone", rule=rule.data)
+        self.ui.ok("rule added from the phone for this session: %s" % json.dumps(rule.data, ensure_ascii=True))
+
+    def _remote_mode(self, m):
+        mode, dur = m.get("mode"), m.get("duration_s")
+        if mode not in ("timed-auto", "ask") or isinstance(dur, bool) or not isinstance(dur, int) or dur < 0:
+            raise _Reject("malformed mode change")
+        key = self._sign_key
+        self._check_signed(m, lambda exp, nonce: mode_mac(key, self.session, mode, dur, exp, nonce))
+        if mode == "timed-auto":
+            if not 0 < dur <= (self.remote_auto_max or 0):
+                raise _Reject("timed-auto duration must be between 1 s and %ds" % (self.remote_auto_max or 0))
+            self.remote_auto_until = time.monotonic() + dur
+            self.ui.ok("timed-auto enabled from the phone for %s (never shell)" % fmt_duration(dur))
+        else:
+            self.remote_auto_until = None
+            self.ui.ok("timed-auto window ended from the phone")
+        self.audit.write("remote_mode", source="phone", mode=mode, duration_s=dur)
 
     # -- main loop ------------------------------------------------------------------------------
 
@@ -1596,8 +2072,12 @@ class Satellite:
     def show_status(self):
         rem = self.remaining()
         busy = "running %s" % self.current.type if self.current else "idle"
-        self.ui.say("  [%s] %s | %s left | %s | mode %s | /help for commands" % (
-            self.fingerprint, self.name, fmt_duration(rem), busy, self.mode))
+        cap = self.lifetime_left()
+        extra = "" if cap is None else " (ends by %s)" % datetime.fromtimestamp(time.time() + cap).strftime("%H:%M")
+        if self.remote_auto_until and time.monotonic() < self.remote_auto_until:
+            extra += " | phone timed-auto %s left" % fmt_duration(self.remote_auto_until - time.monotonic())
+        self.ui.say("  [%s] %s | %s left%s | %s | mode %s | /help for commands" % (
+            self.fingerprint, self.name, fmt_duration(rem), extra, busy, self.mode))
 
     # -- request handling -----------------------------------------------------------------------
 
@@ -1692,6 +2172,10 @@ class Satellite:
         # No rule matched: the mode decides.  shell is never auto-allowed here.
         if self.mode in ("readonly-auto", "timed-auto") and req.type in ("read_file", "list_dir"):
             return "allow", "mode", "mode %s" % self.mode
+        if (self.remote_auto_until and time.monotonic() < self.remote_auto_until
+                and req.type in ("exec", "write_file", "read_file", "list_dir")):
+            return "allow", "mode", "timed-auto from the phone (%s of the window left)" % fmt_duration(
+                self.remote_auto_until - time.monotonic())
         if (self.mode == "timed-auto" and self.auto_until and time.monotonic() < self.auto_until
                 and req.type in ("exec", "write_file")):
             return "allow", "mode", "mode timed-auto (%s of the window left)" % fmt_duration(self.auto_until - time.monotonic())
@@ -1722,11 +2206,27 @@ class Satellite:
             ctx["diff"] = make_diff(os.path.relpath(req.path, self.workdir), old, req.content)
         decision = None
         if action == "ask":
-            self.emit(req.id, "pending")
+            extra = {}
+            if self.remote_approval and self._sign_key is not None:
+                display = render_display(req, ctx, self.name, self.user)
+                req.remote_ok = len(display) <= DISPLAY_CAP
+                if not req.remote_ok:
+                    display = display[:DISPLAY_CAP] + "\n[truncated: too long to approve on the phone, deny only]"
+                req.display, req.digest = display, text_digest(display)
+                extra = {"display": display, "digest": req.digest, "remote_ok": req.remote_ok}
+            self.pending_req = req
+            self.emit(req.id, "pending", **extra)
             try:
                 decision = self.approver(req, self, ctx)
             except Exception as e:  # a broken approver must fail closed
                 decision = Decision(False, "user", "approval failed: %s" % e)
+            with self._answer_lock:           # first answer wins: terminal or phone
+                if req.answer is None:
+                    req.answer = decision
+                decision = req.answer
+                self.pending_req = None
+            if decision.by == "phone":
+                self.ui.say(self.ui.c("cyan", "  answered on the phone: %s" % ("approve" if decision.allow else "deny")))
         elif action == "allow":
             decision = Decision(True, by)
         else:
@@ -1754,7 +2254,12 @@ class Satellite:
                 req.type, self._short(req), note))
             if req.type == "get_policy" and req.reason:
                 self.ui.say("  Agent says (unverified claim): " + req.reason)
-        self.emit(req.id, "approved")
+        if action == "ask" and decision.by in ("user", "phone"):
+            self.touch()                      # only a human approval resets the inactivity timeout
+            rem = self.remaining()
+            self.emit(req.id, "approved", by=decision.by, expires_in_s=None if rem is None else int(rem))
+        else:
+            self.emit(req.id, "approved", by=decision.by)
         req.started = time.monotonic()
         if req.type == "get_policy":
             result = {"mode": self.mode, "rules": [{"source": rule.source, **rule.data} for rule in self.policy.rules],
@@ -2008,6 +2513,8 @@ examples:
       pair, then serve the current directory for 2 hours, asking about every request
   satellite.py --relay http://10.0.0.5:5467 --name devbox --workdir ~/project --ttl 30m
   satellite.py --relay http://127.0.0.1:5467 --name devbox --mode readonly-auto --ttl inf
+  satellite.py --relay https://example.org/groundcontrol --name devbox --remote-approval on
+      also approve from a phone: scan the printed QR code (see docs/remote-approval.md)
   satellite.py log --last 20
       show the 20 most recent audit log entries
 
@@ -2035,9 +2542,20 @@ def build_parser():
                    help="the only directory the agent may touch: file access and working directories are "
                         "confined to it (default: current directory)")
     p.add_argument("--ttl", metavar="DURATION", default=DEFAULT_TTL,
-                   help="lifetime of the session, e.g. 30m, 2h, 1d; inf, forever or 0 for no limit "
-                        "(default: %(default)s). The session ends and the satellite exits afterwards; "
-                        "extend it with /extend at the prompt")
+                   help="inactivity timeout, e.g. 30m, 2h, 1d; inf, forever or 0 for no limit "
+                        "(default: %(default)s). Every approval by you (terminal or phone) resets it; the "
+                        "session ends and the satellite exits when it runs out. /extend prolongs it")
+    p.add_argument("--max-lifetime", metavar="DURATION", default=DEFAULT_MAX_LIFETIME,
+                   help="hard cap on the total session lifetime that no approval or /extend can raise "
+                        "(default: %(default)s; inf for none)")
+    p.add_argument("--remote-approval", choices=("off", "on"), default="off",
+                   help="also allow approving or denying from a phone on the relay's approval page, "
+                        "enrolled with a QR code printed here (default: %(default)s)")
+    p.add_argument("--remote-admin", action="store_true",
+                   help="let the phone also add session rules and open a timed-auto window "
+                        "(requires --remote-approval on)")
+    p.add_argument("--remote-auto-max", metavar="DURATION", default="1h",
+                   help="longest timed-auto window the phone may open (default: %(default)s)")
     p.add_argument("--mode", choices=MODES, default="ask",
                    help="ask: follow the policy, ask about everything else (default); "
                         "readonly-auto: also approve read_file and list_dir inside allowed directories; "
@@ -2090,8 +2608,14 @@ def banner(sat, ui, relay, transport, warning):
     rows = [("Name", sat.name), ("Relay", "%s   [%s]" % (relay, ui.c("green" if transport == "https" else "yellow", transport))),
             ("Workdir", sat.workdir), ("Mode", sat.mode + (" (auto window %s)" % fmt_duration(sat.auto_for)
                                                            if sat.mode == "timed-auto" else "")),
-            ("Lifetime", "%s%s" % (fmt_duration(sat.ttl), "" if sat.ttl is None else
-                                   " (ends about %s)" % datetime.fromtimestamp(time.time() + sat.ttl).strftime("%H:%M")))]
+            ("Inactivity", "%s%s" % (fmt_duration(sat.ttl if sat.started is None else sat.remaining()),
+                                     "" if sat.ttl is None else " (reset by each approval)")),
+            ("Ends by", "no limit" if sat.max_lifetime is None else "%s (maximum lifetime %s)" % (
+                datetime.fromtimestamp(time.time() + (sat.max_lifetime if sat.started is None else sat.lifetime_left())
+                                       ).strftime("%Y-%m-%d %H:%M"), fmt_duration(sat.max_lifetime))),
+            ("Phone", "off" if not sat.remote_approval else
+             "approval page on%s" % (" with remote admin (rules, timed-auto up to %s)" % fmt_duration(sat.remote_auto_max)
+                                     if sat.remote_admin else ""))]
     if sat.fingerprint:
         rows.append(("Fingerprint", ui.bold(sat.fingerprint) + "  (the agent can show the same one: compare them)"))
         rows.append(("Session temp", sat.scope.temp_dir + "  (removed when the session ends)"))
@@ -2101,6 +2625,28 @@ def banner(sat, ui, relay, transport, warning):
         ui.warn(warning)
     if not sat.fingerprint:
         ui.info("The paired agent can request the effective policy rules and mode without another prompt.")
+    ui.say()
+
+
+def print_enrolment(sat, ui, unicode_ok=None):
+    """Print the enrolment URL and its QR code.  Only ever printed here: never sent or logged."""
+    url = sat.enrol_url
+    if not url:
+        return
+    if unicode_ok is None:
+        enc = (getattr(ui.out, "encoding", None) or "").lower().replace("-", "")
+        unicode_ok = ui.colour and enc in ("utf8", "utf_8")
+    ui.say(ui.bold("Phone approval: scan this code or open the link on your phone."))
+    ui.say(ui.dim("It contains this session's approver secret. Do not share it; it stops working when the "
+                  "session ends."))
+    try:
+        lines = qr_render(qr_matrix(url.encode("ascii")), unicode_blocks=unicode_ok)
+    except ValueError:
+        lines = []
+    for line in lines:
+        # black on white so it scans on both dark and light terminal themes
+        ui.say("  " + ("\x1b[30;47m%s\x1b[0m" % line if unicode_ok else line))
+    ui.say("  " + url)
     ui.say()
 
 
@@ -2129,8 +2675,13 @@ def main(argv=None):
     try:
         ttl = parse_duration(args.ttl)
         auto_for = parse_duration(args.auto_for) or 900
+        max_lifetime = parse_duration(args.max_lifetime)
+        remote_auto_max = parse_duration(args.remote_auto_max) or 3600
     except ValueError as e:
         ui.err(str(e))
+        return 2
+    if args.remote_admin and args.remote_approval != "on":
+        ui.err("--remote-admin requires --remote-approval on")
         return 2
     parsed = urllib.parse.urlparse(args.relay)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -2159,7 +2710,9 @@ def main(argv=None):
 
     console = Console(sys.stdin.fileno())
     sat = Satellite(args.relay, name, workdir, ttl, args.mode, policy, config_dir, ui, console,
-                    auto_for=auto_for, approval_timeout=args.approval_timeout, policy_path=policy_path)
+                    auto_for=auto_for, approval_timeout=args.approval_timeout, policy_path=policy_path,
+                    max_lifetime=max_lifetime, remote_approval=args.remote_approval == "on",
+                    remote_admin=args.remote_admin, remote_auto_max=remote_auto_max)
     label, warning = describe_transport(args.relay)
     banner(sat, ui, args.relay.rstrip("/"), label, warning)
     def on_signal(signum, frame):
@@ -2196,6 +2749,9 @@ def main(argv=None):
                 ui.err("could not create or use the session temporary directory: %s" % e)
                 return 1
             except (RelayError, AuthFailure) as e:
+                if sat.session is not None:          # paired, but the approval page could not be set up
+                    ui.err(str(e))
+                    return 1
                 failures += 1
                 st = getattr(e, "status", None)
                 if st == 401:
@@ -2220,6 +2776,7 @@ def main(argv=None):
         ui.say()
         ui.ok("paired. Session fingerprint: " + ui.bold(sat.fingerprint) + ui.dim("  (compare with what the agent shows)"))
         banner(sat, ui, args.relay.rstrip("/"), label, warning)
+        print_enrolment(sat, ui)
         ui.say(ui.dim("Waiting for requests. Every request is shown here for approval. Type /help for commands, "
                       "/revoke or Ctrl-C to end the session."))
         return sat.run()

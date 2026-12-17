@@ -24,7 +24,11 @@ The satellite refuses to start without an interactive terminal on stdin, and ref
 | `--relay URL` | Relay URL including any path prefix (required). |
 | `--name NAME` | Name the agent knows the satellite by. Default: short host name. |
 | `--workdir DIR` | Working directory the agent may access alongside the session temporary directory. Symlinks and `..` are resolved before every check. The config directory is always off limits. |
-| `--ttl DURATION` | Session lifetime: `30m`, `2h`, `1d`; `inf`, `forever` or `0` for no limit. Default `2h`. |
+| `--ttl DURATION` | Inactivity timeout: `30m`, `2h`, `1d`; `inf`, `forever` or `0` for no inactivity limit. Every human approval resets it. Default `2h`. |
+| `--max-lifetime DURATION` | Hard cap on the total session lifetime that no approval or `/extend` can raise; `inf` for none. Default `12h`. |
+| `--remote-approval {off,on}` | Also allow answering requests from a phone on the relay's approval page (see [remote-approval.md](remote-approval.md)). Default `off`. |
+| `--remote-admin` | With `--remote-approval on`: the phone may also add session rules and start a `timed-auto` window. Default off. |
+| `--remote-auto-max DURATION` | Longest `timed-auto` window the phone may start. Default `1h`. |
 | `--mode` | `ask` (default), `readonly-auto` (also approves `read_file` and `list_dir` inside either allowed directory) or `timed-auto` (approves other non-denied requests, never `shell`, for `--auto-for`). |
 | `--auto-for DURATION` | Length of the automatic window in `timed-auto`. Default `15m`. |
 | `--policy FILE` | Policy file. Default `policy.toml` in the config directory. |
@@ -36,7 +40,7 @@ The satellite refuses to start without an interactive terminal on stdin, and ref
 
 ## Lifetime
 
-The session ends after the TTL and the satellite exits. The remaining time is shown in the banner, a warning appears before expiry, and the relay enforces the TTL as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session. Each session has a private temporary directory under `/tmp` that the agent may use alongside the workdir. It is removed with its contents on normal shutdown; a crash or uncatchable termination may leave it behind.
+The TTL is an inactivity timeout: every human approval (at the terminal or from the phone) resets the remaining time to the TTL. Denials, policy or mode auto-allows and agent activity do not. `--max-lifetime` is a hard cap on the total session lifetime; with `--ttl inf` there is no inactivity limit but the cap still applies. When either runs out the session ends and the satellite exits. The banner shows the inactivity time left and the absolute end, a warning appears before expiry, and the relay enforces both limits as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session. Each session has a private temporary directory under `/tmp` that the agent may use alongside the workdir. It is removed with its contents on normal shutdown; a crash or uncatchable termination may leave it behind.
 
 ## Approval prompt
 
@@ -53,6 +57,8 @@ Answers:
 
 `shell` requests are never auto-allowed by a pattern. There are no flags or environment variables that bypass approval.
 
+With `--remote-approval on` the satellite prints an enrolment URL and a QR code at startup. Open it on your phone to answer requests there too; whichever answer arrives first wins and the other prompt closes. Each phone answer is signed with a key derived from a secret that only the terminal and the phone know, and is checked against the satellite's own rendering of the request, so the relay cannot approve anything. The satellite does not need a terminal attached after startup, so it can run inside `tmux`. See [remote-approval.md](remote-approval.md).
+
 ## Policy
 
 `policy.toml` in the config directory (created with a commented default on first run; this replaces the older `~/.satellite`). Rules match on the parsed argv and have an action of `allow`, `ask` or `deny`. See the comments in the generated file for the syntax. Deny wins over ask, and ask over allow.
@@ -61,7 +67,7 @@ The `within_workdir` and `outside_workdir` rule checks consider both the workdir
 
 ## Audit log
 
-`~/.groundcontrol/audit/YYYYMMDD-HHMMSS-<name>.jsonl` (directory 0700, files 0600, append-only JSON Lines). Each entry has the timestamp, session, request id, type, verbatim argv, command or path, cwd, the agent's reason, the decision and who made it (user, policy rule, timeout), exit code, output byte counts and duration. Output contents are never logged. Pairing and session start and end (with reason) are logged too.
+`~/.groundcontrol/audit/YYYYMMDD-HHMMSS-<name>.jsonl` (directory 0700, files 0600, append-only JSON Lines). Each entry has the timestamp, session, request id, type, verbatim argv, command or path, cwd, the agent's reason, the decision and who made it (user, policy rule, timeout), exit code, output byte counts and duration. Output contents are never logged. Pairing and session start and end (with reason) are logged too. With remote approval, phone decisions (`remote_decision`, with request id and digest), rejected remote messages (`remote_rejected`, with the reason), and remote rule and mode changes (`remote_rule`, `remote_mode`) are logged. The approver secret and the keys derived from it are never logged.
 
 ```
 satellite.py log --last 20

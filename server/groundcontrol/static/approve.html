@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0b3d5c">
+<title>Groundcontrol approvals</title>
+<link rel="manifest" href="approve.webmanifest">
+<link rel="icon" href="approve-icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="approve-icon.svg">
+<link rel="stylesheet" href="approve.css">
+<script src="approve.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Groundcontrol</h1>
+  <div id="session" class="muted">Not enrolled</div>
+</header>
+<main>
+  <section id="status" class="card" hidden></section>
+
+  <section id="enrol" class="card" hidden>
+    <h2>Enrol this device</h2>
+    <p>Scan the QR code printed by the satellite with <code>--remote-approval on</code>, or paste its
+      enrolment link here. On iOS, add this page to the Home Screen first and paste the link inside the
+      installed app (it has separate storage).</p>
+    <input id="enrol-link" type="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+      placeholder="https://.../approve#...">
+    <button id="enrol-go" type="button">Enrol</button>
+    <p class="muted">The secret in the link stays on this device. It is never sent to the server.</p>
+  </section>
+
+  <section id="pending"></section>
+  <p id="empty" class="muted" hidden>No requests are waiting for approval.</p>
+
+  <section id="admin" class="card" hidden>
+    <h2>Session controls (remote admin)</h2>
+    <p class="muted">Rules last for this session only. Deny rules always win; shell strings can only be
+      allowed by the exact command.</p>
+    <label for="rule-text">Session rule (JSON, same fields as policy.toml)</label>
+    <textarea id="rule-text" rows="4" spellcheck="false">{"action": "allow", "type": "exec", "argv": ["git", "status"], "exact": true}</textarea>
+    <button id="rule-go" type="button">Review and sign rule</button>
+    <label for="auto-min">Timed-auto window (minutes, never shell)</label>
+    <input id="auto-min" type="number" min="1" step="1" value="15">
+    <button id="auto-go" type="button">Review and sign timed-auto</button>
+    <button id="auto-stop" type="button" class="secondary">End timed-auto now</button>
+    <div id="admin-review" hidden>
+      <p><strong>You are about to sign exactly this:</strong></p>
+      <pre id="admin-text"></pre>
+      <button id="admin-sign" type="button">Sign and send</button>
+      <button id="admin-cancel" type="button" class="secondary">Cancel</button>
+    </div>
+  </section>
+
+  <section id="notices" class="card" hidden></section>
+
+  <section class="card" id="tools" hidden>
+    <button id="push-go" type="button" class="secondary">Enable notifications</button>
+    <button id="forget" type="button" class="secondary">Forget this session</button>
+    <p id="push-state" class="muted"></p>
+  </section>
+</main>
+</body>
+</html>

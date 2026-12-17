@@ -44,7 +44,9 @@ PRK = scrypt(OTP, salt = "gc1|" + name, n = 2^14, r = 8, p = 1, dklen = 32)   # 
 1. Satellite sends `POST /v1/pair` with `{v, name, registration_id, cnonce, info{os,user,workdir,temp_dir,pyver,caps[]}, proof}`:
    - `cnonce`: 16 random bytes, base64
    - `proof = base64(HMAC(PRK, "pair" | name | cnonce))`
-   - `info.ttl_s`: the session lifetime the human chose (`0` = no limit); `info.mode` and `info.version` are informational
+   - `info.ttl_s`: the inactivity timeout the human chose (`0` = no limit; see section 8)
+   - `info.max_lifetime_s`: the hard cap on the total session lifetime (`0` = no cap)
+   - `info.remote_approval`, `info.remote_admin`: whether the approval page is enabled (section 11); `info.mode` and `info.version` are informational
    - `info.temp_dir`: the private session temporary directory, allowed alongside `workdir` and removed on normal shutdown
    - in every `HMAC(K, a | b | c)`, `|` is the literal byte `0x7c` between the parts, and nonces are used in their transmitted base64 text form
 2. The relay checks that an unexpired, unused OTP exists for `name` and verifies `proof`. On success it burns the OTP and replies `{v, session, snonce, ttl, sproof}` (`ttl` in seconds, `0` = no limit):
@@ -90,6 +92,7 @@ All bodies are JSON with `"v": 1`.
 | `POST /v1/event` | `{id, kind, ...}` | `200` |
 | `POST /v1/bye` | `{reason}` | `200` |
 | `GET /satellite.py`, `GET /satellite.py.sha256` | none | download (no authentication) |
+| `GET /approve` and `/v1/approver/*` | see section 11 | approval page and its API (phone, not the satellite) |
 
 Relay messages are redelivered until acknowledged through `ack`, so a lost response does not lose a command. Satellite events are idempotent per `(id, n)`.
 
@@ -107,24 +110,27 @@ Each has `id` (request id), `mseq` (strictly increasing per session) and `type`.
 | `get_policy` | `reason`; automatically shares parsed effective rules and mode, not the policy file |
 | `cancel` | `target` (request id); does not count as the in-flight request |
 | `end` | `reason`: the satellite says goodbye, ends the session and **exits** |
+| `approval`, `rule`, `mode` | signed messages from the approval page, carried unchanged by the relay (section 11) |
 
 ## 7. Satellite events (`/v1/event`)
 
-- `pending`: the human is being asked.
-- `approved`, or `denied{reason, by}` with `by` one of `policy`, `user`, `timeout` (nobody answered), `agent`, `session`.
+- `pending`: the human is being asked. With remote approval it also carries `display` (the satellite's plain-text rendering of the request), `digest` (SHA-256 hex of the UTF-8 `display`) and `remote_ok` (false when the rendering exceeds 48 KB, so the phone can only deny).
+- `approved{by[, expires_in_s]}` with `by` one of `user`, `phone`, `policy`, `mode`; after a human approval (`user` or `phone`) `expires_in_s` carries the reset inactivity deadline. Or `denied{reason, by}` with `by` one of `policy`, `user`, `timeout` (nobody answered), `agent`, `session`.
 - `output{stream:"stdout"|"stderr", n, data_b64}`: chunks of at most 64 KB (the reference satellite sends 32 KB, so the base64 body stays below 64 KB), `n` increasing per request. `read_file` streams the file content the same way on `stdout`.
 - `exit{code, signal, total_bytes, truncated, timed_out, cancelled, duration_s}`. `code` is `null` when a signal ended the process; `total_bytes` counts everything the process wrote, `truncated` says the 1 MB cap cut the output.
 - `result{...}`: answer to file verbs (`read_file`: `size, offset, bytes, truncated`; `write_file`: `path, bytes, created`; `list_dir`: `path, entries[{name,type,size,mtime}], truncated`) or `get_policy` (`policy` with mode and effective rules).
 - `error{message[, cancelled]}`: for example path outside the workdir, or a request cancelled before it ran.
-- `extend{expires_in_s}` (id `session`): the human extended the session locally; the relay moves its deadline. Only the satellite can do this.
+- `extend{expires_in_s}` (id `session`): the human extended the session locally; the relay moves its deadline, never past the maximum lifetime. Only the satellite can do this.
+- `approver_register{auth_hash, admin, auto_max_s}` (id `session`): sent once after pairing with `--remote-approval on`. `auth_hash` is `SHA256(auth_token)` in hex (section 11); later registrations are ignored.
+- `remote_rejected{message_type, target, reason}` (id `session` or the request id): the satellite ignored a remote message; the relay shows the last few on the approval page.
 
 ## 8. Limits and behaviour
 
 - **One in-flight request** per satellite. A second request while one is running gets `busy` at once (no hidden queue).
 - Body max 256 KB; output cap per request 1 MB; file read cap 1 MB; default timeout 120 s, maximum 1 h.
-- Session TTL (default 2 h) is enforced on both sides and extendable only at the satellite.
+- Session TTL (default 2 h) is an **inactivity timeout**: every human approval (terminal or phone) resets the remaining time to the TTL; denials, policy or mode auto-allows and agent activity do not. `/extend` at the satellite adds time. The maximum lifetime (default 12 h) is a hard cap that neither approvals nor `/extend` can raise; with `ttl` 0 (no inactivity limit) it still applies. Both are enforced on both sides.
 - No poll for 60 s marks the satellite offline; after 10 minutes the session ends. A request for an offline satellite is refused at once.
-- Ending: `end` from the relay (MCP tool `end_session`), `bye` from the satellite, TTL expiry, or Ctrl-C at the satellite. The satellite exits in all cases.
+- Ending: `end` from the relay (MCP tool `end_session`), `bye` from the satellite, TTL or maximum lifetime expiry, or Ctrl-C at the satellite. The satellite exits in all cases.
 
 ## 9. HTTP status codes
 
@@ -142,3 +148,54 @@ Still open:
 
 - Per-session rate limiting of pairing attempts across names.
 - Resuming a session after a satellite restart (today a restart needs a new pairing).
+
+## 11. Remote approval (approval page API)
+
+Opt-in at the satellite with `--remote-approval on`; see [remote-approval.md](remote-approval.md) for the security model and user guide. The API is client-agnostic: any client that knows the secret and follows this section can act as an approver.
+
+### Keys
+
+The satellite draws a random 16-byte secret `S` and prints `<relay>/approve#<base64url(S) without padding>` and a QR code of it at the terminal only. `S` is never sent to the relay.
+
+```
+auth_token = HMAC-SHA256(S, "gc1-approver-auth")    # 32 bytes, sent as base64url without padding
+sign_key   = HMAC-SHA256(S, "gc1-approver-sign")    # never leaves the satellite and the approver client
+```
+
+The satellite registers `SHA256(auth_token)` with the event `approver_register` (section 7). The relay stores only that hash.
+
+### Signed messages
+
+As in section 3, `|` is the literal byte `0x7c` between the UTF-8 parts, and MACs are standard base64 with padding. `exp` is a Unix time in seconds (clients use now plus 5 minutes); `nonce` is 16 to 64 characters of `[A-Za-z0-9_-]`, random and used once.
+
+```
+decision: HMAC(sign_key, "gc1-approve" | session | request_id | digest | decision | exp | nonce)
+rule:     HMAC(sign_key, "gc1-rule" | session | rule_text | exp | nonce)
+mode:     HMAC(sign_key, "gc1-mode" | session | mode | duration_s | exp | nonce)
+```
+
+- `digest` is SHA-256 (lower-case hex) of the UTF-8 display text **as shown by the client**. Clients must compute it themselves and never sign a digest received from the relay.
+- `decision` is `approve` or `deny`.
+- `rule_text` is a policy rule as a JSON object (same fields as a `[[rule]]` in `policy.toml`), signed and sent as the exact same text.
+- `mode` is `timed-auto` with `0 < duration_s <= auto_max_s`, or `ask` with `duration_s` 0 to end a window.
+
+The satellite accepts a message only if the session matches, the MAC is valid, `now - 60 <= exp <= now + 960` and the nonce is new. For `approval` it also requires that `target` is the request currently waiting for a human and that `digest` equals the digest of its own rendering, and the first answer (terminal or phone) wins. `deny` can carry `reason` (at most 200 characters after sanitising), which is not covered by the MAC. `rule` and `mode` are honoured only with `--remote-admin`. Remote rules are session-only, are evaluated like other rules (deny wins), and an allow rule needs an exact `command` for `shell` and a non-wildcard program name in `argv` for `exec`. Anything else is ignored, logged in the audit log and reported with the event `remote_rejected`.
+
+### Routes
+
+All approver routes require the `Authorization` header with the scheme `Bearer` followed by base64url(`auth_token`); an unknown token gets `401`, a token for an ended session `410`. They are plain HTTP routes, not MCP tools or resources, so the agent cannot use them. JSON bodies carry `"v": 1` and are limited to 16 KB. API responses carry `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+
+| Route | Request body | Response |
+|---|---|---|
+| `GET /approve`, `/approve.js`, `/approve.css`, `/approve-sw.js`, `/approve.webmanifest`, `/approve-icon.svg` | none (no authentication) | static page with a strict Content Security Policy (no inline code, no third-party sources) |
+| `GET /v1/approver/state` | none | `200` state (below) |
+| `GET /v1/approver/events` | none | `200 text/event-stream`: `event: state` with the state whenever it changes, comments as keepalives; closes after about 60 s or at session end, clients reconnect |
+| `POST /v1/approver/decision` | `{request_id, digest, decision, exp, nonce, mac, reason}` | `202` forwarded, `409` not waiting for approval |
+| `POST /v1/approver/admin` | `{kind:"rule", rule, exp, nonce, mac}` or `{kind:"mode", mode, duration_s, exp, nonce, mac}` | `202` forwarded, `403` without `--remote-admin` |
+| `POST /v1/approver/push` | `{subscription}` (a Web Push subscription as from `PushSubscription.toJSON()`) | `200`, `400` unsupported push service, `501` push not configured |
+
+State: `{v, session, name, fingerprint, state ("online", "offline" or "ended"), end_reason, admin, auto_max_s, expires_at, ends_at, server_time, pending[{id, type, display, digest, remote_ok}], notices[{ts, type, target, reason}], push_key, push_subscribed}`. Times are Unix seconds from the server clock (`expires_at`: inactivity deadline, `ends_at`: maximum lifetime, `null` for no limit). `push_key` is the VAPID public key (base64url, uncompressed P-256 point) or `null`.
+
+The relay forwards accepted bodies to the satellite as relay messages through `poll` with the usual `mseq` (section 6): `approval{target, session, digest, decision, exp, nonce, mac, reason}`, `rule{session, rule, exp, nonce, mac}` and `mode{session, mode, duration_s, exp, nonce, mac}`. It only checks the token and the format; the satellite verifies everything else, so a compromised relay can withhold or delay answers but cannot produce a valid approval.
+
+Push notifications carry no request details, only `{title, body}` naming the satellite; the client fetches the details through the routes above. Subscription endpoints are limited to the push services of the major browsers.
