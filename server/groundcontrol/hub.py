@@ -61,6 +61,9 @@ class Req:
     result: Optional[dict] = None
     error: Optional[str] = None
     cancel_requested: bool = False
+    display: Optional[str] = None       # remote approval: the satellite's rendering, for the phone
+    digest: Optional[str] = None
+    remote_ok: bool = False
 
     @property
     def finished(self) -> bool:
@@ -68,12 +71,23 @@ class Req:
 
 
 class Session:
-    def __init__(self, name, sid, k_s2r, k_r2s, fingerprint, info, ttl, now):
+    def __init__(self, name, sid, k_s2r, k_r2s, fingerprint, info, ttl, now, max_lifetime=0):
         self.name, self.id, self.k_in, self.k_out = name, sid, k_s2r, k_r2s
         self.fingerprint = fingerprint
         self.info = info
         self.created = now
+        self.ttl = ttl or None
+        self.hard_end: Optional[float] = None if not max_lifetime else now + max_lifetime
         self.expires: Optional[float] = None if not ttl else now + ttl
+        if self.expires is not None and self.hard_end is not None:
+            self.expires = min(self.expires, self.hard_end)
+        # remote approval (docs/remote-approval.md): the relay only knows SHA256(auth_token)
+        self.approver_hash: Optional[str] = None
+        self.remote_admin = False
+        self.auto_max_s = 0
+        self.push_subs: List[dict] = []
+        self.notices: List[dict] = []
+        self.version = 0                    # bumped on every change the approval page shows
         self.last_poll = now
         self.last_seq = {"poll": 0, "event": 0}
         self.last_hash: Dict[str, bytes] = {}
@@ -93,6 +107,7 @@ def _clip(v, n=200):
 class Hub:
     def __init__(self, clock: Callable[[], float] = time.monotonic, pairing_timeout: float = PAIRING_TIMEOUT):
         self.clock = clock
+        self.on_pending: Optional[Callable[[Session, Req], None]] = None    # web push hook
         self.pairing_timeout = pairing_timeout
         self.cond = asyncio.Condition()
         self.pairings: Dict[str, Pairing] = {}
@@ -199,13 +214,15 @@ class Hub:
         snonce = crypto.b64(secrets.token_bytes(16))
         k_s2r, k_r2s, fp = crypto.derive_keys(prk, cnonce, snonce, sid)
         ttl = info.get("ttl_s")
-        ttl = ttl if isinstance(ttl, int) and ttl > 0 else 0
+        ttl = ttl if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0 else 0
+        max_life = info.get("max_lifetime_s")
+        max_life = max_life if isinstance(max_life, int) and not isinstance(max_life, bool) and max_life > 0 else 0
         clean = {k: _clip(info.get(k)) for k in ("os", "user", "workdir", "temp_dir", "pyver", "mode", "version")}
         clean["caps"] = [_clip(c, 30) for c in info.get("caps", [])[:20]] if isinstance(info.get("caps"), list) else []
-        s = Session(name, sid, k_s2r, k_r2s, fp, clean, ttl, now)
+        s = Session(name, sid, k_s2r, k_r2s, fp, clean, ttl, now, max_life)
         self.sessions[name] = s
         self.by_id[sid] = s
-        self.log(s, "session_start", ttl_s=ttl or None)
+        self.log(s, "session_start", ttl_s=ttl or None, max_lifetime_s=max_life or None)
         await self.notify()
         return 200, {"v": 1, "session": sid, "snonce": snonce, "ttl": ttl,
                      "sproof": crypto.server_proof(prk, cnonce, snonce)}
@@ -221,7 +238,9 @@ class Hub:
         if s.ended:
             return
         now = self.clock()
-        if s.expires is not None and now >= s.expires:
+        if s.hard_end is not None and now >= s.hard_end:
+            self.end(s, "maximum session lifetime reached (max-lifetime)")
+        elif s.expires is not None and now >= s.expires:
             self.end(s, "session time expired (ttl)")
         elif now - s.last_poll > SESSION_DROP_AFTER:
             self.end(s, "satellite offline for 10 minutes")
@@ -230,6 +249,8 @@ class Hub:
         if s.ended:
             return
         s.ended, s.end_reason = True, reason
+        s.version += 1
+        s.push_subs = []                    # the approver secret dies with the session
         for r in s.requests.values():
             if not r.finished:
                 r.status = "ended"
@@ -257,6 +278,8 @@ class Hub:
                 "caps": s.info.get("caps"), "online": (not s.ended) and self.online(s),
                 "state": "ended" if s.ended else ("online" if self.online(s) else "offline"),
                 "ttl_remaining_s": None if s.expires is None or s.ended else max(0, int(s.expires - now)),
+                "max_lifetime_remaining_s": None if s.hard_end is None or s.ended else max(0, int(s.hard_end - now)),
+                "remote_approval": s.approver_hash is not None, "remote_admin": s.remote_admin,
                 "fingerprint": s.fingerprint, "session": s.id,
                 "end_reason": s.end_reason, "busy_with": s.inflight}
 
@@ -313,11 +336,26 @@ class Hub:
     def apply_event(self, s: Session, body: dict):
         """Update state from a satellite event.  Idempotent: replays change nothing."""
         kind, rid = body.get("kind"), body.get("id")
+        s.version += 1
         if kind == "extend":
-            secs = body.get("expires_in_s")
-            if isinstance(secs, int) and secs >= 0 and s.expires is not None:
-                s.expires = self.clock() + secs
-                self.log(s, "extended", remaining_s=secs)
+            self._set_expiry(s, body.get("expires_in_s"))
+            if s.expires is not None:
+                self.log(s, "extended", remaining_s=max(0, int(s.expires - self.clock())))
+            return
+        if kind == "approver_register":
+            h, admin, auto = body.get("auth_hash"), body.get("admin"), body.get("auto_max_s")
+            if (s.approver_hash is None and isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h)):
+                s.approver_hash = h
+                s.remote_admin = admin is True
+                s.auto_max_s = auto if isinstance(auto, int) and not isinstance(auto, bool) and 0 <= auto <= 86400 else 0
+                self.log(s, "approver_register", admin=s.remote_admin)
+            return
+        if kind == "remote_rejected":
+            note = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "type": _clip(body.get("message_type"), 20), "target": _clip(body.get("target"), 64) or None,
+                    "reason": _clip(body.get("reason"))}
+            s.notices = (s.notices + [note])[-20:]
+            self.log(s, "remote_rejected", **{k: v for k, v in note.items() if k != "ts"})
             return
         req = s.requests.get(rid) if isinstance(rid, str) else None
         if req is None or req.finished:
@@ -325,10 +363,19 @@ class Hub:
         if kind == "pending":
             if req.status == "queued":
                 req.status = "pending"
+                d, dig = body.get("display"), body.get("digest")
+                if (s.approver_hash and isinstance(d, str) and isinstance(dig, str)
+                        and hashlib.sha256(d.encode("utf-8", "surrogatepass")).hexdigest() == dig):
+                    req.display, req.digest, req.remote_ok = d, dig, body.get("remote_ok") is True
+                    if self.on_pending:
+                        self.on_pending(s, req)
         elif kind == "approved":
             req.status = "running"
-            req.decided_by = req.decided_by or "user"
-            self.log(s, "decision", id=rid, decision="allow")
+            by = _clip(body.get("by"), 30)
+            req.decided_by = req.decided_by or by or "user"
+            if by in ("user", "phone"):         # only a human approval resets the inactivity timeout
+                self._set_expiry(s, body.get("expires_in_s"))
+            self.log(s, "decision", id=rid, decision="allow", by=req.decided_by)
         elif kind == "denied":
             req.status, req.decided_by = "denied", _clip(body.get("by"), 30) or "user"
             req.deny_reason = _clip(body.get("reason")) or "denied"
@@ -366,6 +413,17 @@ class Hub:
             self._finish_log(s, req)
         if req.finished and s.inflight == rid:
             s.inflight = None
+
+    def _set_expiry(self, s: Session, secs):
+        """Set the inactivity deadline from the satellite; the hard cap (max lifetime) always applies."""
+        if isinstance(secs, int) and not isinstance(secs, bool) and secs >= 0 and s.expires is not None:
+            s.expires = self.clock() + secs
+            if s.hard_end is not None:
+                s.expires = min(s.expires, s.hard_end)
+
+    def pending_for_approver(self, s: Session) -> List[dict]:
+        return [{"id": r.id, "type": r.type, "display": r.display, "digest": r.digest, "remote_ok": r.remote_ok}
+                for r in s.requests.values() if r.status == "pending" and r.display is not None]
 
     def _finish_log(self, s: Session, req: Req):
         self.log(s, "result", id=req.id, status=req.status, exit_code=req.exit_code, signal=req.signal,

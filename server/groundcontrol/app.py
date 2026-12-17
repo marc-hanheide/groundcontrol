@@ -15,6 +15,8 @@ from starlette.routing import Route
 
 from . import crypto
 from .hub import (DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_WRITE_BYTES, PAIRING_TIMEOUT, Busy, Hub, HubError, Req)
+from .approver import Approver
+from .push import Pusher
 from .relay import Relay
 
 RESPONSE_TEXT_CAP = 100_000    # characters of stdout/stderr returned to the agent per call
@@ -31,6 +33,8 @@ class Config:
     poll_wait: float = 25.0
     tool_wait: float = 45.0          # how long exec & co. wait for approval and completion
     pairing_timeout: float = PAIRING_TIMEOUT
+    config_dir: Optional[Path] = None   # server state such as the VAPID key; None disables web push
+    vapid_subject: str = "mailto:groundcontrol@localhost"
     extra: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -116,6 +120,7 @@ def build(config: Config, *, terminal: bool = False):
     """Return (asgi_app, hub, mcp)."""
     hub = Hub(pairing_timeout=config.pairing_timeout)
     relay = Relay(hub, config.poll_wait, config.satellite_file)
+    approver = Approver(hub, Pusher(config.config_dir, config.vapid_subject))
     base = config.base_path
     mcp_path = base + "/mcp"
     mcp = FastMCP(
@@ -135,7 +140,9 @@ def build(config: Config, *, terminal: bool = False):
                     ("/v1/pair", relay.pair, "POST"), ("/v1/poll", relay.poll, "POST"),
                     ("/v1/event", relay.event, "POST"), ("/v1/bye", relay.bye, "POST"),
                     ("/satellite.py", relay.satellite_py, "GET"),
-                    ("/satellite.py.sha256", relay.satellite_sha, "GET"))
+                    ("/satellite.py.sha256", relay.satellite_sha, "GET"),
+                    # remote approval page and API for the phone (not MCP tools: the agent cannot use them)
+                    *approver.routes())
     for prefix in sorted({"", base}):
         for api, handler, method in relay_routes:
             mcp.custom_route(prefix + api, [method])(handler)

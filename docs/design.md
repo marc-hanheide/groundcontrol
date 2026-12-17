@@ -21,7 +21,8 @@ target machine                         Groundcontrol (one Python process)
 
 - Human presence: foreground terminal; exiting ends access.
 - Local approval only; default deny; the prompt shows the exact argv or command string, cwd and user.
-- Time-boxed sessions (default 2 h), extendable only locally.
+- Optional remote approval (`--remote-approval on`, off by default): the terminal enrols a phone by showing a secret in a QR code; the phone signs each answer over a digest of the text it displays, and the satellite verifies it against its own rendering. The relay only carries signed messages and cannot approve. See [remote-approval.md](remote-approval.md).
+- Time-boxed sessions: an inactivity timeout (default 2 h) reset only by human approvals, and a hard maximum lifetime (default 12 h); extendable only locally and never past the cap.
 - Path scope: file access and cwd confined to the workdir and a private session temporary directory (symlinks resolved before checking). Not a sandbox. The satellite removes the temporary directory and its contents on normal session shutdown; an uncatchable termination may leave it behind.
 - Unprivileged: no `sudo` support in v1.
 - Kill switch: Ctrl-C or `/revoke`.
@@ -35,7 +36,8 @@ target machine                         Groundcontrol (one Python process)
 - Prompt options: yes, no (with a reason for the agent), always this exact request (saved to the policy), pattern for this session or saved to the selected policy file (argv only), deny always, view detail.
 - The agent's free-text `reason` is displayed as "Agent says (unverified claim)" below the verbatim command, in a different style, sanitised and limited to 200 characters.
 - Audit log: `~/.groundcontrol/audit/YYYYMMDD-HHMMSS-<name>.jsonl`, append-only, one file per session, requests and decisions but never output or file contents. View with `satellite.py log`.
-- Lifetime: the satellite lives 2 hours by default (`--ttl`), warns before expiry, and exits when the session ends.
+- Lifetime: the session ends after 2 hours without a human approval by default (`--ttl`) and after 12 hours at most (`--max-lifetime`); the satellite warns before expiry and exits when the session ends.
+- Remote approval: the first answer wins, from the terminal or the phone. A phone approval can only turn an `ask` into an allow, never override a deny. With `--remote-admin` the phone may also add session-only rules (deny rules still win, shell strings only by exact command) and start a `timed-auto` window of at most `--remote-auto-max` (default 1 hour).
 - `write_file` shows a unified diff before approval.
 
 ## Pairing
@@ -61,6 +63,7 @@ One port (default 5467, configurable) with an optional URL prefix. The satellite
 ## Phases
 
 1. MVP (implemented): pairing, `exec` and `shell` with local approval, polling, output chunks, TTL, audit log, policy rules, file verbs with diffs, path checks.
+   - Remote approval R1 and R2 (implemented): signed phone approvals, approval page, QR enrolment, remote admin, Web Push, inactivity TTL with maximum lifetime. Follow-ups: R3 WebAuthn gate before signing, R4 the converse web app as a second approver client.
 2. Policy refinements.
 3. Hardening: HMAC everywhere, reconnect and resume, compose risk checks, redaction.
 4. Integration with the converse web app.

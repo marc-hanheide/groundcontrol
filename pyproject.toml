@@ -13,10 +13,11 @@ dependencies = [
     "mcp>=1.12,<2",     # official MCP Python SDK (FastMCP); 2.x renamed the API
     "uvicorn>=0.30",
     "starlette",
+    "pywebpush>=2.0,<3", # Web Push notifications for the remote approval page
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "zxing-cpp>=2.2", "numpy"]   # zxing-cpp: reference QR decoder for tests only
 
 [project.scripts]
 groundcontrol = "groundcontrol.__main__:main"
@@ -24,6 +25,9 @@ groundcontrol = "groundcontrol.__main__:main"
 [tool.setuptools]
 package-dir = { "" = "server" }
 packages = ["groundcontrol"]
+
+[tool.setuptools.package-data]
+groundcontrol = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

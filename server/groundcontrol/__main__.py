@@ -31,13 +31,20 @@ def main(argv=None):
                    help="seconds to wait for approval and completion (env GC_TOOL_WAIT; default 45)")
     p.add_argument("--pairing-timeout", type=float, default=os.environ.get("GC_PAIRING_TIMEOUT", "120"),
                    help="seconds to complete pairing after registration (env GC_PAIRING_TIMEOUT; default 120)")
+    p.add_argument("--config-dir", type=Path,
+                   default=os.environ.get("GC_CONFIG_DIR", os.path.join("~", ".config", "groundcontrol")),
+                   help="server state directory, e.g. the generated web push (VAPID) key "
+                        "(env GC_CONFIG_DIR; default ~/.config/groundcontrol)")
+    p.add_argument("--vapid-subject", default=os.environ.get("GC_VAPID_SUBJECT", "mailto:groundcontrol@localhost"),
+                   help="contact for push services, a mailto: or https: URL (env GC_VAPID_SUBJECT)")
     p.add_argument("--log-level", default=os.environ.get("GC_LOG_LEVEL", "info"), help="uvicorn log level (env GC_LOG_LEVEL)")
     p.add_argument("--terminal", action="store_true", help="run a local test console instead of the MCP endpoint")
     a = p.parse_args(argv)
     try:
         cfg = Config(host=a.host, port=a.port, base_path=a.base_path, public_url=a.public_url, mcp_token=a.mcp_token,
                      satellite_file=a.satellite_file, poll_wait=a.poll_wait, tool_wait=a.tool_wait,
-                     pairing_timeout=a.pairing_timeout)
+                     pairing_timeout=a.pairing_timeout, config_dir=a.config_dir.expanduser(),
+                     vapid_subject=a.vapid_subject)
     except ValueError as e:
         p.error(str(e))
     app, _, _ = build(cfg, terminal=a.terminal)
