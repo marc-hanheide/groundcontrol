@@ -570,3 +570,73 @@ def test_print_enrolment_unicode_and_ascii(tmp_path):
         text = out.getvalue()
         assert s.enrol_url in text and mark in text
         assert ("█" in text) is unicode_ok
+
+
+def test_e2e_two_satellites_one_approver_device(tmp_path):
+    """One page enrolled with two satellites: each secret acts only on its own session."""
+    server = Server(tool_wait=20)
+    rec = Recorder()
+    sats, phones, runs = {}, {}, []
+    try:
+        for name in ("box", "lab"):
+            (tmp_path / name).mkdir()
+            sat = sat_mod.Satellite(server.url, name, str(tmp_path / name), config_dir=str(tmp_path / (name + "-cfg")),
+                                    approver=wait_phone, transport=rec, remote_approval=True)
+            sat.start_pairing()
+            sat.pair(server.call("request_pairing", name=name)["otp"])
+            sats[name], phones[name] = sat, Phone(server.url, sat.enrol_url, rec)
+            runs.append(Running(sat))
+        box, lab = phones["box"], phones["lab"]
+        assert box.token != lab.token
+        st_box, st_lab = box.http("/v1/approver/state")[1], lab.http("/v1/approver/state")[1]
+        assert (st_box["name"], st_lab["name"]) == ("box", "lab") and st_box["session"] != st_lab["session"]
+        t_box, out_box = in_thread(lambda: server.call("exec", satellite="box", argv=["echo", "b"], reason="r"))
+        t_lab, out_lab = in_thread(lambda: server.call("exec", satellite="lab", argv=["echo", "l"], reason="r"))
+        st_box, p_box = box.wait_pending()
+        st_lab, p_lab = lab.wait_pending()
+        # The lab token cannot see or answer box's request.
+        assert lab.decide(st_lab, p_box, "approve")[0] == 409
+        # lab's key signing for box's session is rejected by box's satellite.
+        digest, exp, n = hashlib.sha256(p_box["display"].encode()).hexdigest(), int(time.time()) + 300, nonce()
+        mac_lab = sat_mod.approval_mac(lab.sign_key, st_box["session"], p_box["id"], digest, "approve", exp, n)
+        assert box.http("/v1/approver/decision", {"request_id": p_box["id"], "digest": digest, "decision": "approve",
+                                                  "exp": exp, "nonce": n, "mac": mac_lab, "reason": ""})[0] == 202
+        deadline = time.time() + 10
+        while not box.http("/v1/approver/state")[1]["notices"] and time.time() < deadline:
+            time.sleep(0.1)
+        assert box.http("/v1/approver/state")[1]["notices"][-1]["reason"] == "bad signature"
+        assert t_box.is_alive()
+        # Deciding in one "tab" never affects the other.
+        assert lab.decide(st_lab, p_lab, "deny", reason="no")[0] == 202
+        t_lab.join(15)
+        assert out_lab["r"]["status"] == "denied" and t_box.is_alive()
+        assert box.http("/v1/approver/state")[1]["pending"][0]["id"] == p_box["id"]
+        assert box.decide(st_box, p_box, "approve")[0] == 202
+        t_box.join(15)
+        assert out_box["r"]["status"] == "done"
+        # Ending one session ends only that approver.
+        assert server.call("end_session", satellite="lab")["status"] == "ended"
+        assert lab.http("/v1/approver/state")[0] == 410
+        assert box.http("/v1/approver/state")[0] == 200
+    finally:
+        for sat in sats.values():
+            sat.finish("test cleanup")
+        for run in runs:
+            run.wait_end(5)
+        server.stop()
+
+
+def test_push_payload_names_the_satellite(monkeypatch, tmp_path):
+    import asyncio
+    p = Pusher(tmp_path / "conf")
+    sent = []
+    monkeypatch.setattr(p, "_send", lambda sub, payload: sent.append(json.loads(payload)))
+
+    class S:
+        push_subs = [{"endpoint": "https://fcm.googleapis.com/x", "keys": {}}]
+
+    async def go():
+        p.notify(S(), "lab")
+        await asyncio.sleep(0.2)
+    asyncio.run(go())
+    assert sent == [{"title": "Groundcontrol", "body": "lab is waiting for your approval", "name": "lab"}]

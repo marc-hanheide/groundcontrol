@@ -16,6 +16,9 @@
 <header>
   <h1>Groundcontrol</h1>
   <div id="session" class="muted">Not enrolled</div>
+  <nav id="tabs" class="tabs" role="tablist" aria-label="Enrolled satellites" hidden>
+    <button id="tab-add" type="button" class="tab add" title="Enrol another satellite" aria-label="Enrol another satellite">+</button>
+  </nav>
 </header>
 <main>
   <section id="status" class="card" hidden></section>
@@ -23,7 +26,7 @@
   <section id="enrol" class="card" hidden>
     <h2>Enrol this device</h2>
     <p>Scan the QR code printed by the satellite with <code>--remote-approval on</code>, or paste its
-      enrolment link here. On iOS, add this page to the Home Screen first and paste the link inside the
+      enrolment link here. Each enrolled satellite gets its own tab. On iOS, add this page to the Home Screen first and paste the link inside the
       installed app (it has separate storage).</p>
     <input id="enrol-link" type="url" autocomplete="off" autocapitalize="off" spellcheck="false"
       placeholder="https://.../approve#...">

@@ -570,3 +570,25 @@ def test_satellite_refuses_without_tty_and_as_root(monkeypatch, capsys):
     monkeypatch.setattr(sat.os, "geteuid", lambda: 0)
     assert sat.main(["--relay", "http://127.0.0.1:1", "--no-color"]) == 2
     assert "root" in capsys.readouterr().out
+
+
+def test_satellite_survives_network_outage(server, make_satellite):
+    r = make_satellite("box")
+    ch = r.sat.chan
+    real = ch.transport
+    down = threading.Event()
+    down.set()
+
+    def flaky(url, method, body, headers, timeout):
+        if down.is_set():
+            raise urllib.error.URLError(OSError("network is unreachable"))
+        return real(url, method, body, headers, timeout)
+    ch.transport = flaky
+    time.sleep(4)                                   # several failed polls with backoff
+    assert r.thread.is_alive() and not r.sat.stop.is_set()
+    down.clear()
+    ok = server.call("exec", satellite="box", argv=["echo", "back"], reason="after the outage")
+    if ok["status"] == "queued":
+        ok = server.call("exec_status", id=ok["id"], wait=30)
+    assert ok["status"] == "done" and ok["stdout"] == "back\n"
+    assert server.hub.sessions["box"].offline_grace == sat.parse_duration(sat.DEFAULT_OFFLINE_GRACE)

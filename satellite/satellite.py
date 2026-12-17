@@ -69,7 +69,8 @@ LIST_CAP = 1000                 # directory entries per list_dir
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 3600
 POLL_HTTP_TIMEOUT = 40          # relay long-poll is about 25 s
-OFFLINE_LIMIT = 600             # the relay ends the session after 10 offline minutes
+DEFAULT_OFFLINE_GRACE = "30m"   # keep retrying through a network outage this long (the relay waits as long)
+TRANSIENT_STATUS = (408, 429, 502, 503, 504)   # proxy or gateway answers while the relay is unreachable
 REASON_MAX = 200
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # no I, L, O, U
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
@@ -1426,6 +1427,10 @@ class Offline(Exception):
     pass
 
 
+class _Transient(Exception):
+    """An answer that did not come from the relay or says it is temporarily unavailable: retry."""
+
+
 class _NoDelayHTTP(http.client.HTTPConnection):
     def connect(self):
         http.client.HTTPConnection.connect(self)
@@ -1472,8 +1477,10 @@ class Channel:
     swapped response is rejected.
     """
 
-    def __init__(self, relay, session, k_s2r, k_r2s, stop, transport=http_call, warn=None):
+    def __init__(self, relay, session, k_s2r, k_r2s, stop, transport=http_call, warn=None, offline_limit=1800,
+                 note=None):
         self.relay = relay.rstrip("/")
+        self.offline_limit = offline_limit      # seconds of failed attempts before giving up, or None
         self.session = session
         self.k_out, self.k_in = k_s2r, k_r2s
         self.seq = {"poll": 0, "event": 0}
@@ -1481,8 +1488,16 @@ class Channel:
         self.stop = stop
         self.transport = transport
         self.warn = warn or (lambda m: None)
+        self.note = note or (lambda m: None)
 
     def call(self, chan, api_path, payload, timeout=15, attempts=None):
+        """Send one request on a channel, retrying through network outages.
+
+        Unreachable relays, gateway errors (502/503/504, 408, 429) and answers without the relay's MAC
+        header (for example a captive portal or proxy page) are retried with backoff and the same
+        sequence number and body; the relay answers such repeats idempotently.  A response that carries
+        a MAC which does not verify is an AuthFailure, never retried.
+        """
         body = json.dumps(payload, separators=(",", ":")).encode()
         with self.locks[chan]:
             self.seq[chan] += 1
@@ -1493,16 +1508,24 @@ class Channel:
             while True:
                 try:
                     status, hdrs, data = self.transport(self.relay + api_path, "POST", body, headers, timeout)
+                    if status in TRANSIENT_STATUS:
+                        raise _Transient("HTTP %d from the relay or a proxy" % status)
+                    if status in (200, 204) and not hdrs.get("X-GC-Mac"):
+                        raise _Transient("an answer that is not from the relay (captive portal or proxy?)")
+                    if tries:
+                        self.note("relay reachable again after %s" % fmt_duration(time.monotonic() - first_fail))
                     break
-                except (urllib.error.URLError, OSError, ValueError) as e:
+                except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException, _Transient) as e:
                     tries += 1
                     first_fail = first_fail or time.monotonic()
                     if (attempts and tries >= attempts) or self.stop.is_set():
                         raise Offline(str(e))
-                    if time.monotonic() - first_fail > OFFLINE_LIMIT:
-                        raise Offline("relay unreachable for %ds" % OFFLINE_LIMIT)
+                    if self.offline_limit is not None and time.monotonic() - first_fail > self.offline_limit:
+                        raise Offline("relay unreachable for %s" % fmt_duration(self.offline_limit))
                     if tries == 1 or tries % 5 == 0:
-                        self.warn("relay unreachable (%s), retrying" % getattr(e, "reason", e))
+                        self.warn("relay unreachable (%s), retrying; the session stays open%s" % (
+                            getattr(e, "reason", e), "" if self.offline_limit is None else
+                            " for up to %s" % fmt_duration(self.offline_limit)))
                     self.stop.wait(delay)
                     delay = min(delay * 2, 15)
         if status == 410:
@@ -1569,13 +1592,14 @@ class Satellite:
     def __init__(self, relay, name, workdir, ttl=7200, mode="ask", policy=None, config_dir=DEFAULT_CONFIG_DIR,
                  ui=None, console=None, approver=None, auto_for=900, approval_timeout=120, transport=http_call,
                  poll_hold=None, policy_path=None, max_lifetime=12 * 3600, remote_approval=False,
-                 remote_admin=False, remote_auto_max=3600, clock=time.time):
+                 remote_admin=False, remote_auto_max=3600, clock=time.time, offline_grace=1800):
         self.relay = relay.rstrip("/")
         self.name = name
         self.scope = Scope(workdir, config_dir)
         self.workdir = self.scope.workdir
         self.ttl = ttl                      # inactivity timeout in seconds, or None
         self.max_lifetime = max_lifetime    # hard cap in seconds, or None
+        self.offline_grace = offline_grace  # how long a network outage may last, or None (ttl and cap apply)
         if remote_admin and not remote_approval:
             raise ValueError("--remote-admin requires --remote-approval on")
         self.remote_approval = bool(remote_approval)
@@ -1680,6 +1704,7 @@ class Satellite:
                      "workdir": self.workdir, "temp_dir": self.scope.temp_dir,
                      "pyver": platform.python_version(), "caps": CAPS,
                      "ttl_s": self.ttl or 0, "max_lifetime_s": self.max_lifetime or 0, "mode": self.mode,
+                     "offline_grace_s": self.offline_grace or 0,
                      "remote_approval": self.remote_approval, "remote_admin": self.remote_admin,
                      "version": __version__},
             "proof": pair_proof(prk, self.name, cnonce)}).encode()
@@ -1704,7 +1729,8 @@ class Satellite:
         self.session = session
         self.pairing_id = None
         self.audit.session = session
-        self.chan = Channel(self.relay, session, k_s2r, k_r2s, self.stop, self.transport, self.ui.warn)
+        self.chan = Channel(self.relay, session, k_s2r, k_r2s, self.stop, self.transport, self.ui.warn,
+                            self.offline_grace, self.ui.info)
         relay_ttl = reply.get("ttl")
         if isinstance(relay_ttl, int) and relay_ttl > 0 and (self.ttl is None or relay_ttl < self.ttl):
             self.ttl = relay_ttl
@@ -2548,6 +2574,10 @@ def build_parser():
     p.add_argument("--max-lifetime", metavar="DURATION", default=DEFAULT_MAX_LIFETIME,
                    help="hard cap on the total session lifetime that no approval or /extend can raise "
                         "(default: %(default)s; inf for none)")
+    p.add_argument("--offline-grace", metavar="DURATION", default=DEFAULT_OFFLINE_GRACE,
+                   help="how long the session survives a network outage: the satellite keeps reconnecting "
+                        "and the relay keeps the session that long (default: %(default)s; inf to wait until "
+                        "the ttl or maximum lifetime ends the session)")
     p.add_argument("--remote-approval", choices=("off", "on"), default="off",
                    help="also allow approving or denying from a phone on the relay's approval page, "
                         "enrolled with a QR code printed here (default: %(default)s)")
@@ -2613,6 +2643,8 @@ def banner(sat, ui, relay, transport, warning):
             ("Ends by", "no limit" if sat.max_lifetime is None else "%s (maximum lifetime %s)" % (
                 datetime.fromtimestamp(time.time() + (sat.max_lifetime if sat.started is None else sat.lifetime_left())
                                        ).strftime("%Y-%m-%d %H:%M"), fmt_duration(sat.max_lifetime))),
+            ("Outages", "reconnects %s" % ("until the session ends" if sat.offline_grace is None
+                                           else "for up to %s" % fmt_duration(sat.offline_grace))),
             ("Phone", "off" if not sat.remote_approval else
              "approval page on%s" % (" with remote admin (rules, timed-auto up to %s)" % fmt_duration(sat.remote_auto_max)
                                      if sat.remote_admin else ""))]
@@ -2677,6 +2709,7 @@ def main(argv=None):
         auto_for = parse_duration(args.auto_for) or 900
         max_lifetime = parse_duration(args.max_lifetime)
         remote_auto_max = parse_duration(args.remote_auto_max) or 3600
+        offline_grace = parse_duration(args.offline_grace)
     except ValueError as e:
         ui.err(str(e))
         return 2
@@ -2712,7 +2745,7 @@ def main(argv=None):
     sat = Satellite(args.relay, name, workdir, ttl, args.mode, policy, config_dir, ui, console,
                     auto_for=auto_for, approval_timeout=args.approval_timeout, policy_path=policy_path,
                     max_lifetime=max_lifetime, remote_approval=args.remote_approval == "on",
-                    remote_admin=args.remote_admin, remote_auto_max=remote_auto_max)
+                    remote_admin=args.remote_admin, remote_auto_max=remote_auto_max, offline_grace=offline_grace)
     label, warning = describe_transport(args.relay)
     banner(sat, ui, args.relay.rstrip("/"), label, warning)
     def on_signal(signum, frame):

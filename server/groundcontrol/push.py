@@ -2,7 +2,7 @@
 
 The VAPID key pair is generated on first start and kept in the server configuration directory
 (mode 0600), never in the repository.  Push payloads carry no command text: only the satellite
-name.  The page fetches the details itself over the authenticated approver API.
+name (also as a separate field, so the page can open that satellite's tab).  The page fetches the details itself over the authenticated approver API.
 """
 import asyncio
 import base64
@@ -95,7 +95,7 @@ class Pusher:
         """Schedule one notification per subscription (fire and forget) on the running loop."""
         if not self.enabled or not session.push_subs:
             return
-        payload = json.dumps({"title": "Groundcontrol", "body": "%s is waiting for your approval" % name})
+        payload = json.dumps({"title": "Groundcontrol", "body": "%s is waiting for your approval" % name, "name": name})
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:

@@ -31,3 +31,11 @@ input, textarea { font: inherit; width: 100%; padding: 8px; margin: 4px 0 8px; b
 textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
 label { display: block; font-size: .9rem; margin-top: 6px; }
 .result { font-weight: 600; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.tabs[hidden] { display: none; }
+.tab { min-width: 0; margin: 0; padding: 6px 10px; border-radius: 8px 8px 0 0; background: transparent;
+       color: #dfe9f1; border: 1px solid #dfe9f1; border-bottom: 0; }
+.tab.active { background: var(--bg); color: var(--fg); border-color: var(--bg); font-weight: 600; }
+.tab.add { font-weight: 700; }
+.badge { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 10px; background: var(--bad);
+         color: #fff; font-size: .8rem; font-weight: 700; }

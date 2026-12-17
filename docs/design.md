@@ -36,7 +36,7 @@ target machine                         Groundcontrol (one Python process)
 - Prompt options: yes, no (with a reason for the agent), always this exact request (saved to the policy), pattern for this session or saved to the selected policy file (argv only), deny always, view detail.
 - The agent's free-text `reason` is displayed as "Agent says (unverified claim)" below the verbatim command, in a different style, sanitised and limited to 200 characters.
 - Audit log: `~/.groundcontrol/audit/YYYYMMDD-HHMMSS-<name>.jsonl`, append-only, one file per session, requests and decisions but never output or file contents. View with `satellite.py log`.
-- Lifetime: the session ends after 2 hours without a human approval by default (`--ttl`) and after 12 hours at most (`--max-lifetime`); the satellite warns before expiry and exits when the session ends.
+- Lifetime: the session ends after 2 hours without a human approval by default (`--ttl`) and after 12 hours at most (`--max-lifetime`); the satellite warns before expiry and exits when the session ends. A network outage ends the session only after `--offline-grace` (default 30 minutes); until then the satellite reconnects and resumes, and authentication failures still stop it at once.
 - Remote approval: the first answer wins, from the terminal or the phone. A phone approval can only turn an `ask` into an allow, never override a deny. With `--remote-admin` the phone may also add session-only rules (deny rules still win, shell strings only by exact command) and start a `timed-auto` window of at most `--remote-auto-max` (default 1 hour).
 - `write_file` shows a unified diff before approval.
 

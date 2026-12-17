@@ -15,6 +15,8 @@ python3 satellite.py --relay https://example.org/groundcontrol --name devbox --r
 3. Optionally tap **Enable notifications**. On iOS (16.4 or later) first add the page to the Home Screen with Share, Add to Home Screen, and open it from there; Safari tabs cannot receive web push.
 4. When the agent sends a request that needs approval, it appears both at the terminal and on the page. Read the verbatim command, the working directory and, for writes, the diff. Tap **Approve** or **Deny** (optionally with a short reason for the agent).
 
+One page can approve for several satellites. Enrolling another satellite (scanning its QR code or pasting its link, also with the **+** tab) adds a tab and keeps the others. Each tab is labelled with the satellite's name and state and has its own pending requests, status line, notifications and remote-admin controls. The page keeps a live connection to every enrolled session, so a request on a background tab shows as a count badge on that tab and in the window title, and a push notification names the satellite and opens its tab. Re-enrolling the same satellite (same name or session) replaces only its own tab. When a session ends, the page deletes that satellite's secret and removes its tab; **Forget this session** does the same for the current tab only. The enrolment card appears again when no tabs are left. Secrets stored by earlier versions of the page are migrated to the new per-satellite storage on first load.
+
 The enrolment link and QR code are valid for this session only. Do not share them or paste them into a chat with the agent: whoever holds the link can approve requests until the session ends.
 
 Options:
@@ -26,6 +28,7 @@ Options:
 | `--remote-auto-max DURATION` | Longest timed-auto window the phone may open. Default `1h`. |
 | `--ttl DURATION` | Inactivity timeout: every human approval (terminal or phone) resets it. Default `2h`. |
 | `--max-lifetime DURATION` | Hard cap on the whole session that no approval or `/extend` can raise. Default `12h`; `inf` for none. |
+| `--offline-grace DURATION` | How long the session survives a network outage before the relay ends it. Default `30m`; `inf` for no limit (the TTL and maximum lifetime still apply). |
 
 ## Security model
 
@@ -39,6 +42,7 @@ The relay carries remote answers but cannot produce them. An approval counts onl
 4. **Signed decision.** `mac = HMAC(sign_key, "gc1-approve" | session | request_id | sha256(display_text) | decision | exp | nonce)` with `decision` `approve` or `deny`.
 5. **Verification at the satellite.** The satellite accepts the answer only if the session matches, the request is the one currently waiting, the digest equals the digest of the satellite's **own** rendering, the MAC is valid, `exp` has not passed (60 s clock skew allowed, at most 15 minutes ahead) and the nonce was not used before. Otherwise it ignores the answer and logs the reason. The first answer wins, from the terminal or the phone. A remote approval can only turn an `ask` into an allow; it never reaches requests that a policy rule denies.
 6. **Session end** (TTL, maximum lifetime, `end_session`, Ctrl-C, `/revoke`, `bye`) invalidates `S`: the satellite forgets `sign_key`, the relay answers `410` on the approver routes, and the page then discards the secret.
+7. **Several satellites on one page.** The page stores each secret under its own IndexedDB key (derived from `SHA256(auth_token)`) and keeps the list of enrolled satellites. Every request uses the `auth_token` of its own tab, and every signature uses that tab's `sign_key` over the session id the tab was first bound to; if the relay ever reports a different session for a secret, the page discards that secret. A key for one session therefore never signs for another, and the other session's satellite would reject it anyway.
 
 Why the digest matters: a compromised relay could show the phone benign text for a harmful command. The phone then signs the digest of the benign text, which does not match the real request, so the satellite rejects the approval. A compromised relay can deny service (drop or delay messages) but cannot cause an approval.
 
@@ -70,7 +74,7 @@ With or without remote approval, `--ttl` is an inactivity timeout: every human a
 
 The server generates a VAPID key pair on first start and keeps the private key in its configuration directory (`--config-dir`, environment `GC_CONFIG_DIR`, default `~/.config/groundcontrol`; `/data` in the Docker image, mount a volume to keep it). The key is never part of the repository. `--vapid-subject` (`GC_VAPID_SUBJECT`) sets the contact URI sent to push services, for example `mailto:you@example.org`.
 
-Notifications carry no command text, only the satellite name ("devbox is waiting for your approval"). Tapping one opens the page, which fetches the details over the authenticated API. Subscriptions are kept in memory for the session only and are only sent to the push services of the major browsers (Google FCM, Mozilla, Apple, Windows), so a subscription cannot make the server contact other hosts.
+Notifications carry no command text, only the satellite name ("devbox is waiting for your approval", plus the name as a separate field so that each satellite gets its own notification). **Enable notifications** applies to the current tab's session; enable it on each tab you want notifications for. Tapping a notification opens the page on that satellite's tab, which fetches the details over the authenticated API. Subscriptions are kept in memory for the session only and are only sent to the push services of the major browsers (Google FCM, Mozilla, Apple, Windows), so a subscription cannot make the server contact other hosts.
 
 Web push needs HTTPS (or `localhost`). Supported: Chrome on Android, Firefox, desktop browsers, and Safari on iOS and iPadOS 16.4 or later **only** when the page has been added to the Home Screen.
 
@@ -94,4 +98,4 @@ How push is verified: the server side (key generation and storage, subscription 
 
 ## Known accepted risk
 
-The page's JavaScript is served by Groundcontrol, so a compromised server could serve code that reads `S` from the phone. This is accepted for now and mitigated by the strict CSP, a static page and no third-party code. Planned follow-ups: a WebAuthn (PRF) gate before signing admin actions and shell or write approvals, a published page hash, and moving the page into the converse web app (a second client of the same documented API, see [protocol.md](protocol.md) section 11). One approver device per session is supported at present.
+The page's JavaScript is served by Groundcontrol, so a compromised server could serve code that reads `S` from the phone. This is accepted for now and mitigated by the strict CSP, a static page and no third-party code. Planned follow-ups: a WebAuthn (PRF) gate before signing admin actions and shell or write approvals, a published page hash, and moving the page into the converse web app (a second client of the same documented API, see [protocol.md](protocol.md) section 11). One approver device per session is supported at present; one device can approve for several sessions.
