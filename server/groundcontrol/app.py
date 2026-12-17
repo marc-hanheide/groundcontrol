@@ -1,6 +1,7 @@
 """FastMCP server (tools and resources) plus the relay routes, in one ASGI app on one port."""
 import base64
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -13,7 +14,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from . import crypto
-from .hub import (DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_WRITE_BYTES, Busy, Hub, HubError, Req)
+from .hub import (DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_WRITE_BYTES, PAIRING_TIMEOUT, Busy, Hub, HubError, Req)
 from .relay import Relay
 
 RESPONSE_TEXT_CAP = 100_000    # characters of stdout/stderr returned to the agent per call
@@ -29,9 +30,12 @@ class Config:
     satellite_file: Optional[Path] = None
     poll_wait: float = 25.0
     tool_wait: float = 45.0          # how long exec & co. wait for approval and completion
+    pairing_timeout: float = PAIRING_TIMEOUT
     extra: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        if not math.isfinite(self.pairing_timeout) or self.pairing_timeout <= 0:
+            raise ValueError("pairing timeout must be a positive finite number")
         self.base_path = "/" + self.base_path.strip("/") if self.base_path.strip("/") else ""
         if self.satellite_file is None:
             self.satellite_file = Path(__file__).resolve().parents[2] / "satellite" / "satellite.py"
@@ -87,13 +91,14 @@ python3 satellite.py --relay {url} --name {name} --workdir ~/project
 ```
 
 Useful options: `--ttl 30m` (default 2h, `inf` for no limit), `--mode readonly-auto`, `--policy FILE`,
-`--help` for everything. Only `--workdir` and its contents are reachable; the session ends and the satellite
-exits when the time is up, on `/revoke` or Ctrl-C.
+`--help` for everything. The workdir and a private session temporary directory are reachable; the session ends and the satellite
+exits when the time is up, on `/revoke` or Ctrl-C. The temporary directory is removed at session end.
 
 ## 3. Pair
 
-1. The agent calls `request_pairing` with the satellite name and tells you the one-time password
-   (`XXXX-XXXX`, valid for 5 minutes, single use).
+1. Start the satellite. It registers a pairing request; ask the agent to list pairing requests and call
+   `request_pairing` with the satellite name. The agent tells you the one-time password (`XXXX-XXXX`).
+   The request and password expire together (default: 2 minutes after the satellite starts pairing).
 2. Type it at the satellite's prompt. Both sides then show the same 6-digit session fingerprint; compare
    them if you want to be sure.
 3. From then on every request the agent makes appears at your terminal for approval.
@@ -109,7 +114,7 @@ non-private address.
 
 def build(config: Config, *, terminal: bool = False):
     """Return (asgi_app, hub, mcp)."""
-    hub = Hub()
+    hub = Hub(pairing_timeout=config.pairing_timeout)
     relay = Relay(hub, config.poll_wait, config.satellite_file)
     base = config.base_path
     mcp_path = base + "/mcp"
@@ -120,11 +125,14 @@ def build(config: Config, *, terminal: bool = False):
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         instructions=("Groundcontrol gives you time-boxed, locally approved access to machines owned by the user. "
                       "Every request is approved by the human at the satellite's terminal, so always give a short, "
-                      "honest `reason` and expect denials and delays. Start with list_satellites; if the machine is "
-                      "not listed, call request_pairing and give the user the one-time password."))
+                      "honest `reason` and expect denials and delays. Check list_pairing_requests for satellites "
+                      "waiting to pair; confirm the name with the user, call request_pairing, and share the OTP. "
+                      "Pairing requests are unauthenticated until the OTP exchange."))
 
     # -- relay routes, with and without the URL prefix -------------------------------------------
-    relay_routes = (("/v1/pair", relay.pair, "POST"), ("/v1/poll", relay.poll, "POST"),
+    relay_routes = (("/v1/pair/register", relay.register_pairing, "POST"),
+                    ("/v1/pair/cancel", relay.cancel_pairing, "POST"),
+                    ("/v1/pair", relay.pair, "POST"), ("/v1/poll", relay.poll, "POST"),
                     ("/v1/event", relay.event, "POST"), ("/v1/bye", relay.bye, "POST"),
                     ("/satellite.py", relay.satellite_py, "GET"),
                     ("/satellite.py.sha256", relay.satellite_sha, "GET"))
@@ -174,7 +182,7 @@ def build(config: Config, *, terminal: bool = False):
             except UnicodeDecodeError:
                 out["content"], out["encoding"] = base64.b64encode(raw).decode(), "base64"
             out.update(req.result or {})
-        elif req.type in ("write_file", "list_dir") and req.status == "done":
+        elif req.type in ("write_file", "list_dir", "get_policy") and req.status == "done":
             out.update(req.result or {})
         return out
 
@@ -196,26 +204,34 @@ def build(config: Config, *, terminal: bool = False):
     def request_pairing(name: str) -> dict:
         """Create a one-time password (OTP) to pair a satellite called `name`.
 
-        Give the OTP to the user; they type it into satellite.py within 5 minutes (single use).
-        See install_instructions for how they start the satellite."""
+        The satellite must register first. The user must enter the OTP before the pending request expires.
+        Confirm the unauthenticated satellite name with the user before sharing the OTP."""
         try:
             return hub.request_pairing(name)
         except HubError as e:
             return {"status": "error", "error": str(e)}
 
     @mcp.tool()
+    def list_pairing_requests() -> dict:
+        """List unverified satellite pairing requests and their remaining lifetime."""
+        return {"pairing_requests": hub.list_pairing_requests()}
+
+    @mcp.tool()
     def list_satellites() -> dict:
-        """List satellites with an active session: name, user, workdir, os, online state, remaining TTL."""
+        """List active satellites, including workdir, temporary directory and remaining TTL."""
         return {"satellites": hub.list_active()}
 
     @mcp.tool()
     def satellite_info(name: str) -> dict:
         """Details of one satellite, including the session fingerprint to compare with its banner."""
+        p = hub.pairing_state(name)
         s = hub.sessions.get(name)
+        if p is not None:
+            return {"name": name, "state": "pairing", "otp_issued": p.otp is not None,
+                    "expires_in_s": max(0, p.expires - hub.clock()),
+                    "note": "unverified pairing request"}
         if s is None:
-            p = hub.pairing_state(name)
-            return {"name": name, "state": "pairing" if p else "unknown",
-                    "note": "waiting for the user to enter the one-time password" if p else "no such satellite"}
+            return {"name": name, "state": "unknown", "note": "no such satellite"}
         return hub.describe(s)
 
     @mcp.tool()
@@ -224,7 +240,7 @@ def build(config: Config, *, terminal: bool = False):
 
         `reason` (required, plain text, max 200 characters) is shown to the user as YOUR claim, next to the
         exact command; it never replaces the command and is not used for policy. `cwd` is relative to the
-        satellite's workdir and must stay inside it. `timeout` in seconds (max 3600). If the user has not
+        satellite's workdir or session temporary directory. `timeout` in seconds (max 3600). If the user has not
         answered yet the result has status pending/running: poll with exec_status(id)."""
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
             return {"status": "error", "error": "argv must be a non-empty list of strings"}
@@ -268,15 +284,24 @@ def build(config: Config, *, terminal: bool = False):
         return view(s, req)
 
     @mcp.tool()
+    async def get_policy(satellite: str, reason: str) -> dict:
+        """Request the satellite's effective policy rules and mode, automatically shared after pairing.
+
+        Rules are advisory: the satellite makes every decision locally and deny rules take precedence.
+        The config directory remains inaccessible through file tools."""
+        return await dispatch(satellite, "get_policy", {}, {}, reason, DEFAULT_TIMEOUT)
+
+    @mcp.tool()
     async def read_file(satellite: str, path: str, reason: str, offset: int = 0, max_bytes: int = 65536) -> dict:
-        """Read a file inside the satellite's workdir (max 1 MB per call), after local approval.
+        """Read a file inside the workdir or session temporary directory (max 1 MB), subject to local policy.
         `reason` is required (max 200 characters), shown as your unverified claim."""
         return await dispatch(satellite, "read_file", {"path": path, "offset": max(0, offset), "max_bytes": max(1, min(max_bytes, 1 << 20))},
                               {"path": path}, reason, DEFAULT_TIMEOUT)
 
     @mcp.tool()
     async def write_file(satellite: str, path: str, content: str, reason: str, create_dirs: bool = False) -> dict:
-        """Write a UTF-8 text file inside the workdir (max 180 KB). The user sees a diff and approves it.
+        """Write a UTF-8 text file inside the workdir or session temporary directory (max 180 KB).
+        The user sees a diff and approves it unless local policy allows the request.
         `reason` is required (max 200 characters), shown as your unverified claim."""
         raw = content.encode("utf-8")
         if len(raw) > MAX_WRITE_BYTES:
@@ -286,7 +311,7 @@ def build(config: Config, *, terminal: bool = False):
 
     @mcp.tool()
     async def list_dir(satellite: str, path: str, reason: str) -> dict:
-        """List a directory inside the workdir, after local approval.
+        """List a directory inside the workdir or session temporary directory, subject to local policy.
         `reason` is required (max 200 characters), shown as your unverified claim."""
         return await dispatch(satellite, "list_dir", {"path": path}, {"path": path}, reason, DEFAULT_TIMEOUT)
 
@@ -333,6 +358,11 @@ def build(config: Config, *, terminal: bool = False):
         """Available satellites (same data as list_satellites)."""
         return json.dumps({"satellites": hub.list_active()}, indent=2)
 
+    @mcp.resource("groundcontrol://pairing-requests", mime_type="application/json")
+    def res_pairing_requests() -> str:
+        """Unverified pending pairing requests (same data as list_pairing_requests)."""
+        return json.dumps({"pairing_requests": hub.list_pairing_requests()}, indent=2)
+
     @mcp.resource("groundcontrol://satellites/{name}", mime_type="application/json")
     def res_satellite(name: str) -> str:
         """One satellite (same data as satellite_info)."""
@@ -352,7 +382,8 @@ def build(config: Config, *, terminal: bool = False):
         app = Starlette(routes=[Route(prefix + api, endpoint=handler, methods=[method])
                                 for prefix in sorted({"", base}) for api, handler, method in relay_routes])
         app.state.terminal_tools = {
-            "request_pairing": request_pairing, "list_satellites": list_satellites,
+            "request_pairing": request_pairing, "list_pairing_requests": list_pairing_requests,
+            "list_satellites": list_satellites,
             "satellite_info": satellite_info, "exec": exec, "shell": shell,
             "exec_status": exec_status, "cancel": cancel, "end_session": end_session,
         }

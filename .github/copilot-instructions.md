@@ -6,9 +6,10 @@ changing behavior, consult the relevant documentation, especially
 and [`docs/protocol.md`](../docs/protocol.md) for HTTP behavior.
 
 Groundcontrol's key invariant is that the satellite's human operator controls
-approval. Preserve default-deny policy, foreground operation, work-directory
-path confinement, and the separation between `exec` (argv, no shell) and
-`shell` (explicitly displayed, never pattern-auto-approved). An agent-supplied
+approval. Preserve default-deny policy, foreground operation, confinement to
+the work directory and private session temporary directory, and the separation
+between `exec` (argv, no shell) and `shell` (explicitly displayed, never
+pattern-auto-approved). An agent-supplied
 `reason` is untrusted display text, not an authorization signal. The protocol
 authenticates messages but does not encrypt them.
 

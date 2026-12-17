@@ -1,6 +1,7 @@
 """HTTP relay routes (docs/protocol.md section 5): pair, poll, event, bye and the satellite download."""
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -73,20 +74,51 @@ class Relay:
 
     # -- routes ---------------------------------------------------------------------------------
 
+    async def _pairing_request(self, request: Request):
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            return None, None, _err(413, "too_large", "body exceeds 256 KB")
+        try:
+            data = json.loads(body.decode() or "{}")
+            name, registration_id = data["name"], data["registration_id"]
+            if (data.get("v") != 1 or not isinstance(name, str) or not NAME_RE.fullmatch(name)
+                    or not isinstance(registration_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", registration_id)):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return None, None, _err(400, "bad_request", "malformed pairing request or unsupported v")
+        return name, registration_id, None
+
+    async def register_pairing(self, request: Request) -> Response:
+        name, registration_id, err = await self._pairing_request(request)
+        if err:
+            return err
+        status, result = self.hub.register_pairing(name, registration_id)
+        return _json(status, result)
+
+    async def cancel_pairing(self, request: Request) -> Response:
+        name, registration_id, err = await self._pairing_request(request)
+        if err:
+            return err
+        status, result = self.hub.cancel_pairing(name, registration_id)
+        return _json(status, result)
+
     async def pair(self, request: Request) -> Response:
         body = await request.body()
         if len(body) > MAX_BODY:
             return _err(413, "too_large", "body exceeds 256 KB")
         try:
             d = json.loads(body.decode() or "{}")
-            name, cnonce, proof = d["name"], d["cnonce"], d["proof"]
+            name, registration_id, cnonce, proof = d["name"], d["registration_id"], d["cnonce"], d["proof"]
             if (d.get("v") != 1 or not isinstance(name, str) or not NAME_RE.match(name)
+                    or not isinstance(registration_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", registration_id)
                     or not isinstance(cnonce, str) or not 8 <= len(cnonce) <= 64 or not isinstance(proof, str)):
                 raise ValueError
             info = d.get("info") if isinstance(d.get("info"), dict) else {}
         except (ValueError, KeyError, TypeError):
             return _err(400, "bad_request", "malformed pairing request or unsupported v")
-        status, obj = await self.hub.complete_pairing(name, cnonce, proof, info)
+        status, obj = await self.hub.complete_pairing(name, registration_id, cnonce, proof, info)
         return _json(status, obj)
 
     async def poll(self, request: Request) -> Response:

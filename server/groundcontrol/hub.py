@@ -11,7 +11,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import crypto
 
-OTP_LIFETIME = 300          # seconds
+PAIRING_TIMEOUT = 120       # seconds
+MAX_PENDING_PAIRINGS = 256
 OTP_MAX_FAILURES = 3
 OFFLINE_AFTER = 60          # no poll for this long: offline
 SESSION_DROP_AFTER = 600    # no poll for this long: session ends
@@ -31,8 +32,9 @@ class HubError(Exception):
 @dataclass
 class Pairing:
     name: str
-    otp: str
+    registration_id: str
     expires: float
+    otp: Optional[str] = None
     failures: int = 0
 
 
@@ -89,8 +91,9 @@ def _clip(v, n=200):
 
 
 class Hub:
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = time.monotonic, pairing_timeout: float = PAIRING_TIMEOUT):
         self.clock = clock
+        self.pairing_timeout = pairing_timeout
         self.cond = asyncio.Condition()
         self.pairings: Dict[str, Pairing] = {}
         self.sessions: Dict[str, Session] = {}      # by satellite name (latest session)
@@ -112,19 +115,55 @@ class Hub:
 
     # -- pairing --------------------------------------------------------------------------------
 
+    def register_pairing(self, name: str, registration_id: str) -> tuple:
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            return 400, {"error": "bad_request", "message": "invalid satellite name"}
+        if not isinstance(registration_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", registration_id):
+            return 400, {"error": "bad_request", "message": "invalid registration id"}
+        if self.get_session(name) is not None:
+            return 409, {"error": "name_in_use", "message": "satellite already has an active session"}
+        current = self.pairing_state(name)
+        if current:
+            if not secrets.compare_digest(current.registration_id, registration_id):
+                return 409, {"error": "name_in_use", "message": "a pairing request already exists for this name"}
+            return 200, {"v": 1, "expires_in_s": max(0, current.expires - self.clock())}
+        self.list_pairing_requests()
+        if len(self.pairings) >= MAX_PENDING_PAIRINGS:
+            return 503, {"error": "capacity", "message": "too many pending pairing requests"}
+        self.pairings[name] = Pairing(name, registration_id, self.clock() + self.pairing_timeout)
+        return 200, {"v": 1, "expires_in_s": self.pairing_timeout}
+
+    def cancel_pairing(self, name: str, registration_id: str) -> tuple:
+        p = self.pairing_state(name)
+        if p is None or not secrets.compare_digest(p.registration_id, registration_id):
+            return 404, {"error": "no_pairing", "message": "no matching pairing request"}
+        del self.pairings[name]
+        return 200, {"v": 1}
+
+    def list_pairing_requests(self) -> List[dict]:
+        for name in list(self.pairings):
+            self.pairing_state(name)
+        return [{"name": p.name, "expires_in_s": max(0, p.expires - self.clock()),
+                 "state": "otp_issued" if p.otp else "waiting"}
+                for p in sorted(self.pairings.values(), key=lambda p: p.name)]
+
     def request_pairing(self, name: str) -> dict:
         if not isinstance(name, str) or not NAME_RE.match(name):
             raise HubError("invalid satellite name: use letters, digits, '.', '_' and '-' (max 32 characters)")
-        cur = self.get_session(name)
-        if cur is not None:
+        if self.get_session(name) is not None:
             raise HubError("satellite %r already has an active session; end it first with end_session" % name)
-        otp = crypto.generate_otp()
-        self.pairings[name] = Pairing(name, otp, self.clock() + OTP_LIFETIME)
-        return {"name": name, "otp": crypto.format_otp(otp), "expires_in_s": OTP_LIFETIME,
-                "expires_at": self._iso(OTP_LIFETIME),
-                "next": ("Tell the user to start satellite.py (see install_instructions) and type this one-time "
-                         "password at its prompt within 5 minutes. After pairing, satellite_info shows the session "
-                         "fingerprint to compare with the satellite's banner.")}
+        p = self.pairing_state(name)
+        if p is None:
+            raise HubError("no pending pairing request for %r; start the satellite first" % name)
+        if p.failures >= OTP_MAX_FAILURES:
+            raise HubError("pairing attempts exhausted; restart the satellite")
+        if p.otp is None:
+            p.otp = crypto.generate_otp()
+        remaining = max(0, p.expires - self.clock())
+        return {"name": name, "otp": crypto.format_otp(p.otp), "expires_in_s": remaining,
+                "expires_at": self._iso(remaining),
+                "next": ("Give the one-time password to the user to enter at the satellite before the request "
+                         "expires. Compare the session fingerprint after pairing.")}
 
     def _iso(self, delta: float) -> str:
         return (datetime.now(timezone.utc) + timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -136,16 +175,18 @@ class Hub:
             return None
         return p
 
-    async def complete_pairing(self, name: str, cnonce: str, proof: str, info: dict) -> tuple:
+    async def complete_pairing(self, name: str, registration_id: str, cnonce: str, proof: str, info: dict) -> tuple:
         """Return (http_status, body).  The scrypt work runs in a thread so the loop stays free."""
         p = self.pairing_state(name)
-        if p is None:
+        if p is None or not secrets.compare_digest(p.registration_id, registration_id):
             return 404, {"error": "no_pairing", "message": "no pairing is pending for this name (or it expired)"}
         if p.failures >= OTP_MAX_FAILURES:
             return 429, {"error": "attempts_exhausted", "message": "too many wrong attempts, ask for a new pairing"}
+        if p.otp is None:
+            return 409, {"error": "otp_not_issued", "message": "the agent has not issued a password yet"}
         prk = await asyncio.to_thread(crypto.derive_prk, p.otp, name)
         ok = crypto.macs_equal(crypto.pair_proof(prk, name, cnonce), proof)
-        if self.pairings.get(name) is not p or p.failures >= OTP_MAX_FAILURES:
+        if self.pairing_state(name) is not p or p.failures >= OTP_MAX_FAILURES:
             return 404, {"error": "no_pairing", "message": "the pairing is no longer valid"}
         if not ok:
             p.failures += 1
@@ -159,7 +200,7 @@ class Hub:
         k_s2r, k_r2s, fp = crypto.derive_keys(prk, cnonce, snonce, sid)
         ttl = info.get("ttl_s")
         ttl = ttl if isinstance(ttl, int) and ttl > 0 else 0
-        clean = {k: _clip(info.get(k)) for k in ("os", "user", "workdir", "pyver", "mode", "version")}
+        clean = {k: _clip(info.get(k)) for k in ("os", "user", "workdir", "temp_dir", "pyver", "mode", "version")}
         clean["caps"] = [_clip(c, 30) for c in info.get("caps", [])[:20]] if isinstance(info.get("caps"), list) else []
         s = Session(name, sid, k_s2r, k_r2s, fp, clean, ttl, now)
         self.sessions[name] = s
@@ -211,6 +252,7 @@ class Hub:
         self.refresh(s)
         now = self.clock()
         return {"name": s.name, "user": s.info.get("user"), "workdir": s.info.get("workdir"),
+                "temp_dir": None if s.ended else s.info.get("temp_dir"),
                 "os": s.info.get("os"), "python": s.info.get("pyver"), "mode": s.info.get("mode"),
                 "caps": s.info.get("caps"), "online": (not s.ended) and self.online(s),
                 "state": "ended" if s.ended else ("online" if self.online(s) else "offline"),

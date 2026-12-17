@@ -29,11 +29,17 @@ def main(argv=None):
                    help="long-poll duration in seconds (env GC_POLL_WAIT; default 25)")
     p.add_argument("--tool-wait", type=float, default=os.environ.get("GC_TOOL_WAIT", "45"),
                    help="seconds to wait for approval and completion (env GC_TOOL_WAIT; default 45)")
+    p.add_argument("--pairing-timeout", type=float, default=os.environ.get("GC_PAIRING_TIMEOUT", "120"),
+                   help="seconds to complete pairing after registration (env GC_PAIRING_TIMEOUT; default 120)")
     p.add_argument("--log-level", default=os.environ.get("GC_LOG_LEVEL", "info"), help="uvicorn log level (env GC_LOG_LEVEL)")
     p.add_argument("--terminal", action="store_true", help="run a local test console instead of the MCP endpoint")
     a = p.parse_args(argv)
-    cfg = Config(host=a.host, port=a.port, base_path=a.base_path, public_url=a.public_url, mcp_token=a.mcp_token,
-                 satellite_file=a.satellite_file, poll_wait=a.poll_wait, tool_wait=a.tool_wait)
+    try:
+        cfg = Config(host=a.host, port=a.port, base_path=a.base_path, public_url=a.public_url, mcp_token=a.mcp_token,
+                     satellite_file=a.satellite_file, poll_wait=a.poll_wait, tool_wait=a.tool_wait,
+                     pairing_timeout=a.pairing_timeout)
+    except ValueError as e:
+        p.error(str(e))
     app, _, _ = build(cfg, terminal=a.terminal)
     if a.terminal:
         from .terminal import run

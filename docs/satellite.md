@@ -9,9 +9,11 @@ python3 satellite.py --relay https://example.org/groundcontrol --name devbox --w
 ```
 
 1. The banner shows the name, relay, transport (`https`, or `http (MAC only)` with a warning if plain http goes to a non-private address), workdir, mode, time left and, once paired, the session fingerprint.
-2. Ask the agent to call `request_pairing("devbox")`. It gives you a one-time password (`XXXX-XXXX`, valid for 5 minutes). Type it at the prompt.
+2. The satellite registers an unverified pairing request. Ask the agent to find it with `list_pairing_requests`, confirm the name, and call `request_pairing("devbox")`. Type the resulting one-time password (`XXXX-XXXX`) at the prompt. Pairing must finish within two minutes of registration by default; restart the satellite if it expires.
 3. Compare the fingerprint with the one the agent reports, if you wish.
 4. Requests now arrive one at a time. Only one request can be in flight; others get `busy`.
+
+The agent may request the effective policy and mode automatically after pairing. This shares parsed rules, including session-only rules, not policy-file comments or access to the config directory.
 
 The satellite refuses to start without an interactive terminal on stdin, and refuses to run as root unless you pass `--allow-root`.
 
@@ -21,9 +23,9 @@ The satellite refuses to start without an interactive terminal on stdin, and ref
 | --- | --- |
 | `--relay URL` | Relay URL including any path prefix (required). |
 | `--name NAME` | Name the agent knows the satellite by. Default: short host name. |
-| `--workdir DIR` | The only directory the agent may touch. Symlinks and `..` are resolved before every check. The config directory is always off limits. |
+| `--workdir DIR` | Working directory the agent may access alongside the session temporary directory. Symlinks and `..` are resolved before every check. The config directory is always off limits. |
 | `--ttl DURATION` | Session lifetime: `30m`, `2h`, `1d`; `inf`, `forever` or `0` for no limit. Default `2h`. |
-| `--mode` | `ask` (default), `readonly-auto` (also approves `read_file` and `list_dir` inside the workdir) or `timed-auto` (approves other non-denied requests, never `shell`, for `--auto-for`). |
+| `--mode` | `ask` (default), `readonly-auto` (also approves `read_file` and `list_dir` inside either allowed directory) or `timed-auto` (approves other non-denied requests, never `shell`, for `--auto-for`). |
 | `--auto-for DURATION` | Length of the automatic window in `timed-auto`. Default `15m`. |
 | `--policy FILE` | Policy file. Default `policy.toml` in the config directory. |
 | `--config-dir DIR` | Config, policy and audit directory. Default `~/.groundcontrol` (mode 0700). |
@@ -34,7 +36,7 @@ The satellite refuses to start without an interactive terminal on stdin, and ref
 
 ## Lifetime
 
-The session ends after the TTL and the satellite exits. The remaining time is shown in the banner, a warning appears before expiry, and the relay enforces the TTL as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session.
+The session ends after the TTL and the satellite exits. The remaining time is shown in the banner, a warning appears before expiry, and the relay enforces the TTL as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session. Each session has a private temporary directory under `/tmp` that the agent may use alongside the workdir. It is removed with its contents on normal shutdown; a crash or uncatchable termination may leave it behind.
 
 ## Approval prompt
 
@@ -45,6 +47,7 @@ Answers:
 - `y` yes, `n` no (you may add a reason that is returned to the agent)
 - `a` always allow this exact request
 - `p` allow a pattern for this session (`exec` only, matched on argv)
+- `s` allow and save an argv pattern to the selected policy file (`exec` only)
 - `d` deny always
 - `v` view full detail
 
@@ -53,6 +56,8 @@ Answers:
 ## Policy
 
 `policy.toml` in the config directory (created with a commented default on first run; this replaces the older `~/.satellite`). Rules match on the parsed argv and have an action of `allow`, `ask` or `deny`. See the comments in the generated file for the syntax. Deny wins over ask, and ask over allow.
+
+The `within_workdir` and `outside_workdir` rule checks consider both the workdir and the session temporary directory as allowed scope. A saved pattern is appended to the selected policy file, including when `--policy` selects a different file.
 
 ## Audit log
 

@@ -116,6 +116,7 @@ def make_satellite(tmp_path, server):
         approver = approver or Approver()
         sat = sat_mod.Satellite(server.url, name, str(wd), ttl=ttl, mode=mode, policy=policy or sat_mod.Policy(),
                                 config_dir=str(cfg), approver=approver)
+        sat.start_pairing()
         otp = server.call("request_pairing", name=name)["otp"]
         sat.pair(otp)
         run = Running(sat)

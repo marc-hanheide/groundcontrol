@@ -3,6 +3,8 @@ import base64
 import hashlib
 import json
 import os
+import select
+import subprocess
 import sys
 import threading
 import time
@@ -19,8 +21,9 @@ DENY = lambda req: sat.Decision(False, "user", "not today")
 
 
 def test_pairing_wrong_password_and_lockout(server, tmp_path):
-    otp = server.call("request_pairing", name="box")["otp"]
     s = sat.Satellite(server.url, "box", str(tmp_path), config_dir=str(tmp_path / "c"))
+    s.start_pairing()
+    otp = server.call("request_pairing", name="box")["otp"]
     with pytest.raises(sat.RelayError) as e:
         s.pair("AAAA-AAAA")
     assert e.value.status == 401
@@ -37,7 +40,99 @@ def test_pairing_wrong_password_and_lockout(server, tmp_path):
     s2 = sat.Satellite(server.url, "nobody", str(tmp_path), config_dir=str(tmp_path / "c2"))
     with pytest.raises(sat.RelayError) as e:
         s2.pair("AAAA-AAAA")
-    assert e.value.status == 404
+    assert e.value.status == 0
+    s.cancel_pairing()
+    s.cleanup_temp()
+
+
+def test_pairing_request_discovery_and_collision(server, tmp_path):
+    assert server.call("request_pairing", name="box")["status"] == "error"
+    first = sat.Satellite(server.url, "box", str(tmp_path), config_dir=str(tmp_path / "c"))
+    second = sat.Satellite(server.url, "box", str(tmp_path), config_dir=str(tmp_path / "c2"))
+    first.start_pairing()
+    try:
+        pending = server.call("list_pairing_requests")["pairing_requests"]
+        assert len(pending) == 1 and pending[0]["name"] == "box"
+        assert pending[0]["state"] == "waiting" and 0 < pending[0]["expires_in_s"] <= 120
+        assert "registration_id" not in pending[0] and "otp" not in pending[0]
+        assert json.loads(server.resource("groundcontrol://pairing-requests"))["pairing_requests"][0]["name"] == "box"
+        assert server.call("satellite_info", name="box")["state"] == "pairing"
+        with pytest.raises(sat.RelayError) as error:
+            second.start_pairing()
+        assert error.value.status == 409
+        with pytest.raises(sat.RelayError) as error:
+            first.pair("AAAA-AAAA")
+        assert error.value.status == 409
+        otp = server.call("request_pairing", name="box")["otp"]
+        assert server.call("list_pairing_requests")["pairing_requests"][0]["state"] == "otp_issued"
+        first.pair(otp)
+        assert server.call("list_pairing_requests")["pairing_requests"] == []
+    finally:
+        if first.pairing_id:
+            first.cancel_pairing()
+        if first.session:
+            first.finish("test cleanup")
+        first.cleanup_temp()
+
+
+def test_satellite_cli_pairing_timeout(tmp_path):
+    server = Server(pairing_timeout=0.5)
+    master, slave = os.openpty()
+    process = subprocess.Popen(
+        [PY, "-u", sat.__file__, "--relay", server.url, "--name", "timeout-box", "--workdir", str(tmp_path),
+         "--config-dir", str(tmp_path / "config"), "--allow-root", "--no-color"],
+        stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    os.close(slave)
+    try:
+        output, _ = process.communicate(timeout=10)
+        assert process.returncode == 1
+        assert b"Pairing request registered" in output and b"pairing request expired" in output
+        assert server.call("list_pairing_requests")["pairing_requests"] == []
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        os.close(master)
+        server.stop()
+
+
+def test_satellite_cli_start_then_enter_otp(server, tmp_path):
+    master, slave = os.openpty()
+    process = subprocess.Popen(
+        [PY, "-u", sat.__file__, "--relay", server.url, "--name", "cli-box", "--workdir", str(tmp_path),
+         "--config-dir", str(tmp_path / "config"), "--allow-root", "--no-color"],
+        stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    os.close(slave)
+    try:
+        output = b""
+        deadline = time.monotonic() + 10
+        while b"One-time password:" not in output:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0], output
+            chunk = os.read(process.stdout.fileno(), 4096)
+            assert chunk, output
+            output += chunk
+        assert server.call("list_pairing_requests")["pairing_requests"][0]["name"] == "cli-box"
+        otp = server.call("request_pairing", name="cli-box")["otp"]
+        os.write(master, (otp + "\n").encode())
+        deadline = time.monotonic() + 10
+        while b"paired. Session fingerprint:" not in output:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0], output
+            chunk = os.read(process.stdout.fileno(), 4096)
+            assert chunk, output
+            output += chunk
+        assert server.call("satellite_info", name="cli-box")["state"] == "online"
+        assert server.call("end_session", satellite="cli-box")["status"] == "ended"
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        process.stdout.close()
+        os.close(master)
 
 
 def test_pair_list_info_resources_and_install(server, make_satellite):
@@ -141,6 +236,52 @@ def test_file_verbs_and_scope(server, make_satellite, tmp_path):
     assert res["status"] == "error"
     assert len(appr.seen) == n                      # refused before any prompt
     assert "policy.toml" not in json.dumps(server.call("list_dir", satellite="box", path=".gc", reason="x"))
+
+
+def test_session_temp_directory_is_scoped_and_removed(server, make_satellite, tmp_path):
+    r = make_satellite("box")
+    temp = r.sat.scope.temp_dir
+    assert server.call("satellite_info", name="box")["temp_dir"] == temp
+    assert os.path.isdir(temp) and os.stat(temp).st_mode & 0o777 == 0o700
+    path = os.path.join(temp, "scratch.txt")
+    assert server.call("write_file", satellite="box", path=path, content="scratch", reason="test")["status"] == "done"
+    assert server.call("read_file", satellite="box", path=path, reason="test")["content"] == "scratch"
+    out = server.call("exec", satellite="box", argv=[PY, "-c", "import os;print(os.getcwd())"],
+                      cwd=temp, reason="test")
+    assert out["stdout"].strip() == temp
+    os.symlink(str(tmp_path), os.path.join(temp, "escape"))
+    assert server.call("list_dir", satellite="box", path=os.path.join(temp, "escape"), reason="test")["status"] == "error"
+    assert server.call("read_file", satellite="box", path=os.path.join(temp, "..", "outside"), reason="test")["status"] == "error"
+    server.call("end_session", satellite="box")
+    assert r.wait_end(10) and not os.path.exists(temp)
+    assert tmp_path.exists()
+
+
+def test_get_policy_shares_effective_rules_without_opening_config(server, make_satellite):
+    policy = sat.Policy.from_text('[[rule]]\nname="permitted"\naction="allow"\nargv=["echo"]\n')
+    approver = Approver(lambda req: sat.Decision(False, "user", "deny"))
+    r = make_satellite("box", approver, policy=policy)
+    result = server.call("get_policy", satellite="box", reason="choose an allowed command")
+    assert result["status"] == "done" and result["policy"]["mode"] == "ask"
+    assert result["policy"]["rules"] == [{"source": "policy", "name": "permitted", "action": "allow", "argv": ["echo"]}]
+    assert not approver.seen
+    assert server.call("get_policy", satellite="box", reason="")["status"] == "error"
+    assert server.call("read_file", satellite="box", path=str(r.config_dir / "policy.toml"),
+                       reason="try config")["status"] == "error"
+
+
+def test_persistent_pattern_is_visible_and_used(server, make_satellite):
+    approver = Approver(lambda req: sat.Decision(True, remember=("pattern_persist", ["echo", "*"])))
+    policy = sat.Policy.from_text('[[rule]]\naction="deny"\nargv=["echo", "secret"]\n')
+    r = make_satellite("box", approver, policy=policy)
+    assert server.call("exec", satellite="box", argv=["echo", "first"], reason="test")["status"] == "done"
+    assert server.call("exec", satellite="box", argv=["echo", "second"], reason="test")["status"] == "done"
+    assert server.call("exec", satellite="box", argv=["echo", "secret"], reason="test")["status"] == "denied"
+    assert len(approver.seen) == 1
+    policy_text = (r.config_dir / "policy.toml").read_text()
+    assert sat.Policy.from_text(policy_text).rules[0].argv == ["echo"]
+    rules = server.call("get_policy", satellite="box", reason="inspect")["policy"]["rules"]
+    assert rules[1]["argv"] == ["echo"] and rules[1]["source"] == "policy"
 
 
 def test_policy_allow_ask_deny_and_modes(server, make_satellite):
@@ -287,7 +428,10 @@ def test_end_session_makes_satellite_exit(server, make_satellite):
     assert server.call("list_satellites")["satellites"] == []
     assert server.call("exec", satellite="box", argv=["true"], reason="x")["status"] == "error"
     # a new pairing is needed (and works) afterwards
+    assert server.call("request_pairing", name="box")["status"] == "error"
+    r.sat.start_pairing()
     assert server.call("request_pairing", name="box")["otp"]
+    r.sat.cancel_pairing()
 
 
 def test_ttl_expiry_ends_both_sides(server, make_satellite):
@@ -400,10 +544,11 @@ def test_base_path_prefix_and_mcp_token(tmp_path):
                     await c.initialize()
                     res = await c.call_tool(tool, a)
                     return res.content[0].text
-        otp = json.loads(asyncio.run(call("request_pairing", name="box")))["otp"]
         wd = tmp_path / "w"
         wd.mkdir()
         satellite = sat.Satellite(s.url, "box", str(wd), config_dir=str(tmp_path / "c"), approver=Approver())
+        satellite.start_pairing()
+        otp = json.loads(asyncio.run(call("request_pairing", name="box")))["otp"]
         satellite.pair(otp)
         run = threading.Thread(target=satellite.run, daemon=True)
         run.start()

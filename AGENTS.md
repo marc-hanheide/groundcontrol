@@ -29,9 +29,11 @@ features in that file unless its supported minimum is deliberately changed.
   policy or a locally selected mode allows otherwise.
 - Preserve the satellite's foreground, human-present lifecycle and local
   kill/revoke controls. Do not introduce an unattended or inbound-access path.
-- Keep file operations confined to the configured work directory, including
-  after resolving symlinks. The local Groundcontrol configuration remains
-  inaccessible through agent file tools.
+- Keep file operations confined to the configured work directory and the
+  private session temporary directory, including after resolving symlinks.
+  Remove the temporary directory on normal session shutdown. The local
+  Groundcontrol configuration remains inaccessible through agent file tools;
+  `get_policy` separately shares the parsed effective rules.
 - `exec` uses an argument vector without a shell. `shell` is a distinct,
   explicitly displayed request and must not become pattern-auto-approved.
 - An agent-provided `reason` is an unverified claim for display only, never an

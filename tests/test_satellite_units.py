@@ -1,6 +1,8 @@
 import json
+import io
 import os
 import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -168,6 +170,72 @@ def test_rule_to_toml_roundtrip():
     text = sat.rule_to_toml({"name": "x", "action": "deny", "type": "shell", "command": "echo 'a' \"b\" \\ #"})
     r = sat.Policy.from_text(text).rules[0]
     assert r.command == "echo 'a' \"b\" \\ #" and r.action == "deny"
+
+
+def test_interactive_persistent_pattern_uses_selected_policy(tmp_path):
+    class Answers:
+        def __init__(self):
+            self.values = iter(["s", "echo *"])
+
+        def read_line(self, **kwargs):
+            return next(self.values)
+
+    ui = sat.Ui(colour=False, out=io.StringIO())
+    approver = sat.TerminalApprover(ui, Answers())
+    approver.show = lambda *args: None
+    request = req(argv=["echo", "hello"], cwd=str(tmp_path))
+    owner = SimpleNamespace(should_abort=lambda req: False)
+    decision = approver(request, owner, {})
+    assert decision.allow and decision.remember == ("pattern_persist", ["echo", "*"])
+
+    selected = tmp_path / "custom.toml"
+    selected.write_text("")
+    satellite = sat.Satellite("http://localhost", "box", str(tmp_path), config_dir=str(tmp_path / "config"),
+                              ui=ui, policy_path=str(selected))
+    try:
+        satellite._remember(request, decision)
+        rule = sat.Policy.load(str(selected)).rules[0]
+        assert rule.argv == ["echo"] and not rule.exact
+        assert not (tmp_path / "config" / "policy.toml").exists()
+    finally:
+        satellite.audit.close()
+
+
+def test_temp_cleanup_refuses_replaced_directory(tmp_path):
+    ui = sat.Ui(colour=False, out=io.StringIO())
+    satellite = sat.Satellite("http://localhost", "box", str(tmp_path), config_dir=str(tmp_path / "config"), ui=ui)
+    directory = tmp_path / "session"
+    directory.mkdir()
+    info = directory.stat()
+    satellite.scope.temp_dir = str(directory)
+    satellite.scope.temp_identity = (info.st_dev, info.st_ino)
+    directory.rename(tmp_path / "original-session")
+    directory.symlink_to(tmp_path / "config")
+    try:
+        satellite.cleanup_temp()
+        assert directory.is_symlink() and (tmp_path / "config").exists()
+        assert satellite.exit_code == 1
+        assert "refusing to remove" in ui.out.getvalue()
+    finally:
+        satellite.audit.close()
+
+
+def test_scope_rejects_replaced_temp_directory(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    directory = tmp_path / "session"
+    directory.mkdir()
+    secret = tmp_path / "secret"
+    secret.write_text("outside")
+    scope = sat.Scope(str(work), str(tmp_path / "config"))
+    scope.temp_dir = str(directory)
+    info = directory.stat()
+    scope.temp_identity = (info.st_dev, info.st_ino)
+    assert scope.resolve(str(directory / "new")) == str(directory / "new")
+    directory.rename(tmp_path / "original-session")
+    directory.symlink_to(tmp_path)
+    with pytest.raises(sat.ScopeError):
+        scope.resolve(str(directory / "secret"))
 
 
 # ---- display safety ----------------------------------------------------------------------------

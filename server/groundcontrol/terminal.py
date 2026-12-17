@@ -9,6 +9,7 @@ import uvicorn
 
 HELP = """Commands:
   pair NAME                Create a pairing password
+  pairings                 List unverified pending pairing requests
   list                     List active satellites
   info NAME                Show satellite status and fingerprint
   exec NAME ARGV...        Run a program (quote arguments as in a shell)
@@ -30,6 +31,8 @@ def parse_command(line, read=input):
         return command, {}
     if command == "list" and len(parts) == 1:
         return "list_satellites", {}
+    if command == "pairings" and len(parts) == 1:
+        return "list_pairing_requests", {}
     if command in ("pair", "info", "end", "status", "cancel") and len(parts) == 2:
         names = {"pair": ("request_pairing", "name"), "info": ("satellite_info", "name"),
                  "end": ("end_session", "satellite"), "status": ("exec_status", "id"),

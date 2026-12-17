@@ -56,11 +56,14 @@ def test_terminal_pair_execute_and_disable_mcp(tmp_path):
             assert error.value.code == 404
         assert b"satellite" in urllib.request.urlopen(url + "/satellite.py").read()
 
+        approver = Approver()
+        satellite = sat.Satellite(url, "box", str(tmp_path), config_dir=str(tmp_path / "cfg"), approver=approver)
+        satellite.start_pairing()
+        console.send("pairings")
+        assert '"name": "box"' in console.read_until("groundcontrol> ")
         console.send("pair box")
         pairing = console.read_until("groundcontrol> ")
         otp = re.search(r'"otp": "([^"]+)"', pairing).group(1)
-        approver = Approver()
-        satellite = sat.Satellite(url, "box", str(tmp_path), config_dir=str(tmp_path / "cfg"), approver=approver)
         satellite.pair(otp)
         running = Running(satellite)
 
@@ -108,7 +111,7 @@ def test_environment_configuration_and_cli_precedence(monkeypatch, tmp_path):
         "GC_HOST": "0.0.0.0", "GC_PORT": "8888", "GC_BASE_PATH": "/gc/",
         "GC_PUBLIC_URL": "https://example.test/gc", "GC_MCP_TOKEN": "token",
         "GC_SATELLITE_FILE": str(tmp_path / "satellite.py"), "GC_POLL_WAIT": "2.5",
-        "GC_TOOL_WAIT": "7", "GC_LOG_LEVEL": "debug",
+        "GC_TOOL_WAIT": "7", "GC_PAIRING_TIMEOUT": "80", "GC_LOG_LEVEL": "debug",
     }.items():
         monkeypatch.setenv(key, value)
     seen = {}
@@ -126,3 +129,4 @@ def test_environment_configuration_and_cli_precedence(monkeypatch, tmp_path):
     assert (cfg.public_url, cfg.mcp_token) == ("https://example.test/gc", "token")
     assert cfg.satellite_file == tmp_path / "satellite.py"
     assert (cfg.poll_wait, cfg.tool_wait, seen["log_level"], seen["terminal"]) == (2.5, 7.0, "debug", False)
+    assert cfg.pairing_timeout == 80

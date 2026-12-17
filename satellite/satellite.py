@@ -7,8 +7,8 @@ for the options and `docs/satellite.md` for the full documentation.
 Security summary (details in docs/design.md and docs/protocol.md):
   * only outbound HTTP requests (long-polling) to the Groundcontrol relay;
   * every request is approved at this terminal (default deny, human presence required);
-  * all file access and working directories are confined to the workdir;
-  * every message is authenticated with HMAC-SHA256 keys derived from a one-time password;
+  * file access and working directories are confined to the workdir and session temporary directory;
+  * session messages use HMAC-SHA256 keys derived from a one-time password;
   * messages are authenticated, not encrypted: use a tunnel (VPN, SSH, Netbird) or https.
 """
 import argparse
@@ -22,6 +22,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import platform
 import queue
@@ -29,11 +30,13 @@ import re
 import secrets
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -65,7 +68,7 @@ OFFLINE_LIMIT = 600             # the relay ends the session after 10 offline mi
 REASON_MAX = 200
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # no I, L, O, U
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-CAPS = ["exec", "shell", "read_file", "write_file", "list_dir", "cancel"]
+CAPS = ["exec", "shell", "read_file", "write_file", "list_dir", "get_policy", "cancel"]
 MODES = ("ask", "readonly-auto", "timed-auto")
 DEFAULT_CONFIG_DIR = "~/.groundcontrol"
 
@@ -251,11 +254,22 @@ def _is_within(path, root):
 
 
 class Scope:
-    """Confines everything the agent names to the workdir and keeps it out of the config dir."""
+    """Confines paths to the workdir and session temporary directory, excluding config."""
 
     def __init__(self, workdir, config_dir):
         self.workdir = os.path.realpath(workdir)
         self.config_dir = os.path.realpath(os.path.expanduser(config_dir))
+        self.temp_dir = None
+        self.temp_identity = None
+
+    def _temp_valid(self):
+        if self.temp_dir is None or self.temp_identity is None:
+            return False
+        try:
+            st = os.lstat(self.temp_dir)
+            return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == self.temp_identity
+        except OSError:
+            return False
 
     def resolve(self, path, base=None):
         """Resolve path (relative to base or the workdir) and return the real absolute path.
@@ -270,8 +284,9 @@ class Scope:
             path = os.path.expanduser(path)
         full = path if os.path.isabs(path) else os.path.join(base or self.workdir, path)
         real = os.path.realpath(full)
-        if not _is_within(real, self.workdir):
-            raise ScopeError("path is outside the workdir (%s)" % self.workdir)
+        temp_allowed = (self._temp_valid() and _is_within(real, self.temp_dir) and self._temp_valid())
+        if not (_is_within(real, self.workdir) or temp_allowed):
+            raise ScopeError("path is outside the workdir and session temporary directory (%s)" % self.workdir)
         if _is_within(real, self.config_dir):
             raise ScopeError("path is inside the protected Groundcontrol config directory")
         return real
@@ -311,8 +326,8 @@ DEFAULT_POLICY = '''\
 #                   A pattern for argv[0] without "/" is compared with the program's base name.
 #   exact           true: argv must match completely, no extra arguments
 #   any_arg         some argument after the prefix must match one of these patterns
-#   within_workdir  true: every non-option argument must resolve inside the workdir
-#   outside_workdir true: matches when any path-like argument resolves outside the workdir
+#   within_workdir  true: every non-option argument must resolve inside an allowed directory
+#   outside_workdir true: matches when any path-like argument resolves outside both allowed directories
 #   command         exact shell string (type "shell")
 #   path            fnmatch pattern for file verbs, relative to the workdir
 #   cwd             exact working directory
@@ -320,7 +335,7 @@ DEFAULT_POLICY = '''\
 #   name            label shown in the audit log
 #
 # The modes of satellite.py (--mode) build on this file: "ask" follows these rules and asks about
-# everything else; "readonly-auto" also approves read_file and list_dir inside the workdir;
+# everything else; "readonly-auto" also approves read_file and list_dir inside allowed directories;
 # "timed-auto" also approves other non-denied requests (never shell) during a limited window.
 
 # ---- deny -------------------------------------------------------------------------------------
@@ -592,6 +607,7 @@ class Rule:
         unknown = set(d) - _RULE_KEYS
         if unknown:
             raise PolicyError("unknown rule field(s): %s" % ", ".join(sorted(unknown)))
+        self.data = dict(d)
         self.action = d.get("action")
         if self.action not in ("allow", "ask", "deny"):
             raise PolicyError("rule action must be allow, ask or deny: %r" % (d,))
@@ -906,7 +922,7 @@ class Request:
 
 
 class Decision:
-    """Outcome of an approval.  remember: None, ("always",), ("pattern", [tokens]) or ("deny_always",)."""
+    """Outcome of an approval, optionally remembering an exact request or argv pattern."""
 
     def __init__(self, allow, by="user", reason=None, remember=None):
         self.allow = allow
@@ -958,8 +974,8 @@ class TerminalApprover:
         options = ["[y]es", "[n]o"]
         keys = "yn"
         if req.type == "exec":
-            options += ["[a]lways this exact request", "[p]attern for this session"]
-            keys += "ap"
+            options += ["[a]lways this exact request", "[p]attern for this session", "[s]ave pattern"]
+            keys += "aps"
         else:
             options.append("[a]lways this exact request")
             keys += "a"
@@ -994,12 +1010,14 @@ class TerminalApprover:
                 return Decision(True, remember=("always",))
             if ans == "d":
                 return Decision(False, "user", "denied by the user (always)", remember=("deny_always",))
-            if ans == "p" and req.type == "exec":
+            if ans in ("p", "s") and req.type == "exec":
                 default = " ".join(shlex.quote(t) for t in (req.argv[:2] + ["*"] if len(req.argv) > 2 else req.argv))
                 ui.say("  Pattern (shell-style words, * wildcards; a trailing * allows any further arguments).")
                 ui.say("  Press Enter for: " + ui.bold(default))
                 ui.say("  Pattern> ", end="")
                 pat = self.console.read_line(timeout=60, abort=lambda: sat.should_abort(req))
+                if pat is None:
+                    return Decision(False, "timeout", "pattern entry timed out or was cancelled")
                 try:
                     toks = shlex.split(pat.strip() or default)
                 except ValueError as e:
@@ -1011,11 +1029,11 @@ class TerminalApprover:
                 if not argv_match(toks[:-1] if toks[-1] == "*" else toks, req.argv, exact=toks[-1] != "*"):
                     ui.warn("that pattern does not even match this request")
                     continue
-                return Decision(True, remember=("pattern", toks))
+                return Decision(True, remember=("pattern" if ans == "p" else "pattern_persist", toks))
             if ans == "v":
                 self.detail(req, sat, ctx)
                 continue
-            ui.warn("please answer y, n, a, p, d or v")
+            ui.warn("please answer y, n, a, p, s, d or v")
 
     # -- rendering ---------------------------------------------------------------------------
 
@@ -1250,7 +1268,7 @@ def describe_transport(relay_url):
 class Satellite:
     def __init__(self, relay, name, workdir, ttl=7200, mode="ask", policy=None, config_dir=DEFAULT_CONFIG_DIR,
                  ui=None, console=None, approver=None, auto_for=900, approval_timeout=120, transport=http_call,
-                 poll_hold=None):
+                 poll_hold=None, policy_path=None):
         self.relay = relay.rstrip("/")
         self.name = name
         self.scope = Scope(workdir, config_dir)
@@ -1258,6 +1276,7 @@ class Satellite:
         self.ttl = ttl                      # seconds or None
         self.mode = mode
         self.config_dir = os.path.expanduser(config_dir)
+        self.policy_path = os.path.expanduser(policy_path) if policy_path else os.path.join(self.config_dir, "policy.toml")
         self.policy = policy or Policy()
         self.ui = ui or Ui(colour=False)
         self.console = console or Console(None)
@@ -1271,6 +1290,8 @@ class Satellite:
         self.chan = None
         self.session = None
         self.fingerprint = None
+        self.pairing_id = None
+        self.pairing_deadline = None
         self.inbox = queue.Queue()
         self.cancelled_ids = set()
         self.current = None                  # Request being executed
@@ -1286,15 +1307,63 @@ class Satellite:
 
     # -- pairing --------------------------------------------------------------------------------
 
+    def start_pairing(self):
+        """Register this satellite and return the remaining pairing lifetime in seconds."""
+        if self.pairing_id is None:
+            self.pairing_id = secrets.token_urlsafe(24)
+        body = json.dumps({"v": PROTOCOL, "name": self.name, "registration_id": self.pairing_id}).encode()
+        started = time.monotonic()
+        try:
+            status, _, data = self.transport(self.relay + "/v1/pair/register", "POST", body,
+                                             {"Content-Type": "application/json"}, 10)
+        except (urllib.error.URLError, OSError) as e:
+            raise RelayError(0, "cannot register with the relay: %s" % getattr(e, "reason", e))
+        try:
+            reply = json.loads(data.decode() or "{}")
+        except ValueError:
+            raise AuthFailure("malformed registration reply")
+        if not isinstance(reply, dict):
+            raise AuthFailure("malformed registration reply")
+        if status != 200:
+            self.pairing_id = None
+            raise RelayError(status, reply.get("message", ""))
+        remaining = reply.get("expires_in_s")
+        if (isinstance(remaining, bool) or not isinstance(remaining, (int, float))
+                or not math.isfinite(remaining) or remaining <= 0):
+            raise AuthFailure("invalid pairing request lifetime")
+        self.pairing_deadline = started + remaining
+        return max(0, self.pairing_deadline - time.monotonic())
+
+    def cancel_pairing(self):
+        if self.pairing_id is None:
+            return
+        body = json.dumps({"v": PROTOCOL, "name": self.name, "registration_id": self.pairing_id}).encode()
+        try:
+            status, _, data = self.transport(self.relay + "/v1/pair/cancel", "POST", body,
+                                             {"Content-Type": "application/json"}, 5)
+        except (urllib.error.URLError, OSError) as e:
+            raise RelayError(0, "cannot cancel pairing request: %s" % getattr(e, "reason", e))
+        if status not in (200, 404):
+            raise RelayError(status, "cannot cancel pairing request")
+        self.pairing_id = None
+
     def pair(self, otp_text):
         """Pair with the relay.  Raises ValueError (bad input), RelayError or AuthFailure."""
+        if self.pairing_id is None:
+            raise RelayError(0, "register a pairing request first")
         otp = normalise_otp(otp_text)
+        if self.scope.temp_dir is None:
+            path = os.path.realpath(tempfile.mkdtemp(prefix="groundcontrol-", dir="/tmp"))
+            st = os.lstat(path)
+            self.scope.temp_dir = path
+            self.scope.temp_identity = (st.st_dev, st.st_ino)
         prk = derive_prk(otp, self.name)
         cnonce = b64(secrets.token_bytes(16))
         body = json.dumps({
-            "v": PROTOCOL, "name": self.name, "cnonce": cnonce,
+            "v": PROTOCOL, "name": self.name, "registration_id": self.pairing_id, "cnonce": cnonce,
             "info": {"os": "%s %s" % (platform.system(), platform.release()), "user": self.user,
-                     "workdir": self.workdir, "pyver": platform.python_version(), "caps": CAPS,
+                     "workdir": self.workdir, "temp_dir": self.scope.temp_dir,
+                     "pyver": platform.python_version(), "caps": CAPS,
                      "ttl_s": self.ttl or 0, "mode": self.mode, "version": __version__},
             "proof": pair_proof(prk, self.name, cnonce)}).encode()
         try:
@@ -1316,6 +1385,7 @@ class Satellite:
             raise AuthFailure("the relay did not prove knowledge of the one-time password")
         k_s2r, k_r2s, self.fingerprint = derive_keys(prk, cnonce, snonce, session)
         self.session = session
+        self.pairing_id = None
         self.audit.session = session
         self.chan = Channel(self.relay, session, k_s2r, k_r2s, self.stop, self.transport, self.ui.warn)
         relay_ttl = reply.get("ttl")
@@ -1331,6 +1401,24 @@ class Satellite:
         return self.fingerprint
 
     # -- lifetime -------------------------------------------------------------------------------
+
+    def cleanup_temp(self):
+        path = self.scope.temp_dir
+        if path is None:
+            return
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != self.scope.temp_identity:
+                raise OSError("temporary directory was replaced; refusing to remove it")
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.ui.warn("could not remove session temporary directory %s: %s" % (path, e))
+            self.exit_code = 1
+            return
+        self.scope.temp_dir = None
+        self.scope.temp_identity = None
 
     def remaining(self):
         return None if self.expires is None else max(0.0, self.expires - time.monotonic())
@@ -1467,6 +1555,7 @@ class Satellite:
         w = self._worker
         if w is not None:
             w.join(5)
+        self.cleanup_temp()
         self.audit.close()
         return self.exit_code
 
@@ -1529,7 +1618,7 @@ class Satellite:
         """Fill the request from the message and enforce the path scope.  Raises ValueError/ScopeError."""
         m = req.msg
         t = req.type
-        if t not in _REQUEST_TYPES:
+        if t not in _REQUEST_TYPES and t != "get_policy":
             raise ValueError("unsupported request type %r" % (t,))
         if not req.id or len(req.id) > 64:
             raise ValueError("bad request id")
@@ -1558,7 +1647,7 @@ class Satellite:
             if not isinstance(c, str) or not c.strip() or "\0" in c or len(c) > 100000:
                 raise ValueError("command must be a non-empty string")
             req.command = c
-        else:
+        elif t in ("read_file", "write_file", "list_dir"):
             raw = m.get("path", ".") if t == "list_dir" else m.get("path")
             req.path_raw = raw
             req.path = self.scope.resolve(raw)
@@ -1579,6 +1668,8 @@ class Satellite:
 
     def decide(self, req):
         """Return (action, by, note) with action allow | ask | deny.  The reason is never consulted."""
+        if req.type == "get_policy":
+            return "allow", "mode", "policy sharing"
         # Built-in protection of the config directory, independent of the policy file.
         if req.type == "exec":
             hit = req.argv[0] and self.scope.in_config(req.argv[0], req.cwd)
@@ -1661,9 +1752,21 @@ class Satellite:
         if action == "allow":
             self.ui.say(self.ui.c("green", "✔ auto-approved") + " %s %s (%s)" % (
                 req.type, self._short(req), note))
+            if req.type == "get_policy" and req.reason:
+                self.ui.say("  Agent says (unverified claim): " + req.reason)
         self.emit(req.id, "approved")
         req.started = time.monotonic()
-        if req.type in ("exec", "shell"):
+        if req.type == "get_policy":
+            result = {"mode": self.mode, "rules": [{"source": rule.source, **rule.data} for rule in self.policy.rules],
+                      "timed_auto_remaining_s": max(0, self.auto_until - time.monotonic()) if self.auto_until else 0,
+                      "note": ("Policy is advisory; deny overrides ask and allow, shell patterns cannot auto-allow, "
+                               "and the config directory remains protected. Local decisions are authoritative.")}
+            if len(json.dumps(result, ensure_ascii=True).encode()) > 200 * 1024:
+                self.emit(req.id, "error", message="policy is too large to share")
+            else:
+                self.emit(req.id, "result", policy=result)
+            self.audit.write("result", id=req.id, duration_s=round(time.monotonic() - req.started, 3))
+        elif req.type in ("exec", "shell"):
             self.current = req
             self._worker = threading.Thread(target=self._run_process, args=(req,), name="exec", daemon=True)
             self._worker.start()
@@ -1679,37 +1782,42 @@ class Satellite:
             return render_argv(req.argv)[0][:80]
         if req.type == "shell":
             return visible(req.command)[0][:80]
+        if req.type == "get_policy":
+            return "effective policy"
         return visible(req.path)[0]
 
     def _remember(self, req, decision):
         """Apply 'always', 'pattern' and 'deny always' answers."""
         kind = decision.remember[0]
         d = {"name": "%s by the user %s" % (kind.replace("_", " "), now_iso()[:10])}
-        if kind == "pattern":
+        if kind in ("pattern", "pattern_persist"):
             toks = decision.remember[1]
             prefix = toks[:-1] if toks[-1] == "*" else toks
             d.update(action="allow", type="exec", argv=prefix, exact=toks[-1] != "*")
-            self.policy.rules.append(Rule(d, "session"))     # this session only
-            self.ui.ok("allowed for this session: " + " ".join(shlex.quote(t) for t in toks))
-            return
-        d["action"] = "allow" if kind == "always" else "deny"
-        d["type"] = req.type
-        if req.type == "exec":
-            d.update(argv=req.argv, exact=True, cwd=req.cwd)
-        elif req.type == "shell":
-            d.update(command=req.command, cwd=req.cwd)
+            if kind == "pattern":
+                self.policy.rules.append(Rule(d, "session"))
+                self.ui.ok("allowed for this session: " + " ".join(shlex.quote(t) for t in toks))
+                return
         else:
-            d.update(path=req.path, exact=True)
-            if req.type == "write_file":
-                d["sha256"] = req.sha256
+            d["action"] = "allow" if kind == "always" else "deny"
+            d["type"] = req.type
+            if req.type == "exec":
+                d.update(argv=req.argv, exact=True, cwd=req.cwd)
+            elif req.type == "shell":
+                d.update(command=req.command, cwd=req.cwd)
+            else:
+                d.update(path=req.path, exact=True)
+                if req.type == "write_file":
+                    d["sha256"] = req.sha256
         try:
-            with open(os.path.join(self.config_dir, "policy.toml"), "a", encoding="utf-8") as f:
+            with open(self.policy_path, "a", encoding="utf-8") as f:
                 f.write(rule_to_toml(d))
             self.policy.rules.append(Rule(d, "policy"))
-            self.ui.ok("saved to policy.toml: %s this exact request" % ("allow" if kind == "always" else "deny"))
+            self.ui.ok("saved to %s: %s" % (self.policy_path, "allow pattern" if kind == "pattern_persist" else
+                                           ("allow" if kind == "always" else "deny") + " this exact request"))
         except OSError as e:
             self.policy.rules.append(Rule(d, "session"))
-            self.ui.warn("could not write policy.toml (%s), rule kept for this session only" % e)
+            self.ui.warn("could not write %s (%s), rule kept for this session only" % (self.policy_path, e))
 
     # -- executing ------------------------------------------------------------------------------
 
@@ -1890,8 +1998,8 @@ Lets an LLM agent work on THIS machine for a limited time, with every request ap
 this terminal. It only makes outbound HTTP requests to the Groundcontrol relay (a long poll), it
 needs no open ports, and it stops (and exits) when the session ends.
 
-Start it in a foreground terminal, then ask the agent to request pairing for the satellite's name.
-The agent gives you a one-time password (XXXX-XXXX, valid for 5 minutes): type it at the prompt.
+Start it in a foreground terminal. It registers a pairing request; ask the agent to find it and
+give you a one-time password (XXXX-XXXX). Enter it before the pairing request expires.
 """
 
 EPILOG = """\
@@ -1932,7 +2040,7 @@ def build_parser():
                         "extend it with /extend at the prompt")
     p.add_argument("--mode", choices=MODES, default="ask",
                    help="ask: follow the policy, ask about everything else (default); "
-                        "readonly-auto: also approve read_file and list_dir inside the workdir; "
+                        "readonly-auto: also approve read_file and list_dir inside allowed directories; "
                         "timed-auto: also approve other non-denied requests (never shell) for --auto-for")
     p.add_argument("--auto-for", metavar="DURATION", default="15m",
                    help="length of the automatic window in timed-auto mode (default: %(default)s)")
@@ -1986,10 +2094,13 @@ def banner(sat, ui, relay, transport, warning):
                                    " (ends about %s)" % datetime.fromtimestamp(time.time() + sat.ttl).strftime("%H:%M")))]
     if sat.fingerprint:
         rows.append(("Fingerprint", ui.bold(sat.fingerprint) + "  (the agent can show the same one: compare them)"))
+        rows.append(("Session temp", sat.scope.temp_dir + "  (removed when the session ends)"))
     for k, v in rows:
         ui.say("  %-12s%s" % (k, v))
     if warning:
         ui.warn(warning)
+    if not sat.fingerprint:
+        ui.info("The paired agent can request the effective policy rules and mode without another prompt.")
     ui.say()
 
 
@@ -2048,45 +2159,56 @@ def main(argv=None):
 
     console = Console(sys.stdin.fileno())
     sat = Satellite(args.relay, name, workdir, ttl, args.mode, policy, config_dir, ui, console,
-                    auto_for=auto_for, approval_timeout=args.approval_timeout)
+                    auto_for=auto_for, approval_timeout=args.approval_timeout, policy_path=policy_path)
     label, warning = describe_transport(args.relay)
     banner(sat, ui, args.relay.rstrip("/"), label, warning)
-    ui.say(ui.bold("How to start:"))
-    ui.say("  1. Ask your agent to request pairing for the satellite %s." % ui.bold('"%s"' % name))
-    ui.say("  2. It gives you a one-time password like ABCD-EFGH (valid for 5 minutes).")
-    ui.say("  3. Enter that password below. Nothing is possible before that.")
-    ui.say()
-
     def on_signal(signum, frame):
         raise _Graceful(signal.Signals(signum).name)
     for s in (signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
         signal.signal(s, on_signal)
 
     try:
+        try:
+            remaining = sat.start_pairing()
+        except (RelayError, AuthFailure) as e:
+            ui.err("could not register pairing request: %s" % e)
+            return 1
+        ui.say(ui.bold("Pairing request registered for %s." % name))
+        ui.say("Ask your agent to find it and give you the one-time password.")
+        ui.say("Enter it within %s. Nothing is possible before that." % fmt_duration(remaining))
+        ui.say()
         failures = 0
         while True:
             ui.say(ui.bold("One-time password: "), end="")
             try:
-                line = console.read_line(timeout=None)
+                line = console.read_line(timeout=max(0, sat.pairing_deadline - time.monotonic()))
             except EOFError:
+                return 1
+            if line is None or time.monotonic() >= sat.pairing_deadline:
+                ui.err("pairing request expired; restart the satellite to try again")
                 return 1
             try:
                 sat.pair(line)
                 break
             except ValueError as e:
                 ui.warn(str(e))
+            except OSError as e:
+                ui.err("could not create or use the session temporary directory: %s" % e)
+                return 1
             except (RelayError, AuthFailure) as e:
                 failures += 1
                 st = getattr(e, "status", None)
                 if st == 401:
                     ui.err("wrong password (the agent's request allows only 3 attempts)")
                 elif st == 429:
-                    ui.err("too many wrong attempts: this password is now invalid. Ask the agent for a new pairing.")
+                    ui.err("too many wrong attempts: restart the satellite to request a new pairing.")
                     sat.audit.write("pair", name=name, ok=False, error="attempts exhausted")
                     return 1
                 elif st == 404:
-                    ui.err("no pairing is pending for the name %r. Ask the agent to call request_pairing first "
-                           "(passwords expire after 5 minutes)." % name)
+                    ui.err("pairing request expired or was cancelled; restart the satellite")
+                    return 1
+                elif st == 409:
+                    ui.err("the agent has not issued a password yet; ask it to pair %r" % name)
                 elif st == 0:
                     ui.err(str(e))
                 else:
@@ -2104,6 +2226,13 @@ def main(argv=None):
     except (KeyboardInterrupt, _Graceful) as e:
         sat.finish("stopped by the user (%s)" % ("Ctrl-C" if isinstance(e, KeyboardInterrupt) else e), exit_code=130)
         return 130
+    finally:
+        if sat.pairing_id is not None:
+            try:
+                sat.cancel_pairing()
+            except RelayError as e:
+                ui.warn("could not cancel pairing request; it will expire: %s" % e)
+        sat.cleanup_temp()
 
 
 if __name__ == "__main__":

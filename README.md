@@ -11,9 +11,9 @@ Status: MVP. Pairing, `exec`, `shell`, file verbs, policy, audit log, TTL and th
 - Outbound only: no inbound ports on the target machine.
 - Human present: the satellite refuses to start without an interactive terminal; ending it ends all access.
 - Local approval only: Groundcontrol cannot approve anything. Default deny.
-- Active pairing: the agent requests a one-time password (OTP) through MCP and shares it with the user, who types it at the satellite. No pairing, no commands.
-- Time-boxed (2 hours by default), path-scoped, unprivileged sessions with a local audit log.
-- Authenticated, not encrypted: every message carries an HMAC; confidentiality comes from https or a tunnel (VPN, SSH, Netbird).
+- Satellite-first pairing: the satellite registers, then the agent shares a one-time password (OTP) with the user, who types it at the satellite. No pairing, no commands.
+- Time-boxed (2 hours by default), path-scoped, unprivileged sessions with a local audit log and a private session temporary directory.
+- Authenticated, not encrypted: session messages carry an HMAC; confidentiality comes from https or a tunnel (VPN, SSH, Netbird). Pairing registrations are unauthenticated.
 - Minimal install: one Python file, no dependencies. Groundcontrol serves it and explains how to install it.
 
 ## Quick start
@@ -27,7 +27,7 @@ python3 -m venv .venv && .venv/bin/pip install -e .
 
 Options: `--host` (default `127.0.0.1`), `--port` (default `5467`), `--base-path` (URL prefix, routes also work without it), `--public-url` (used in the install instructions, otherwise taken from `Host` and `X-Forwarded-*`), `--mcp-token` (require `Authorization: Bearer ...` on the MCP endpoint). The MCP endpoint is `<base>/mcp` (streamable HTTP).
 
-Server configuration can also be set with environment variables: `GC_HOST`, `GC_PORT`, `GC_BASE_PATH`, `GC_PUBLIC_URL`, `GC_MCP_TOKEN`, `GC_SATELLITE_FILE`, `GC_POLL_WAIT`, `GC_TOOL_WAIT`, and `GC_LOG_LEVEL`. Command-line options take precedence.
+Server configuration can also be set with environment variables: `GC_HOST`, `GC_PORT`, `GC_BASE_PATH`, `GC_PUBLIC_URL`, `GC_MCP_TOKEN`, `GC_SATELLITE_FILE`, `GC_POLL_WAIT`, `GC_TOOL_WAIT`, `GC_PAIRING_TIMEOUT`, and `GC_LOG_LEVEL`. Command-line options take precedence.
 
 Point your MCP client at it, then ask the agent for `install_instructions`. On the target machine:
 
@@ -37,11 +37,11 @@ sha256sum satellite.py            # compare with the value the agent shows
 python3 satellite.py --relay https://example.org/groundcontrol --name devbox --workdir ~/project
 ```
 
-The agent calls `request_pairing("devbox")` and tells you the password (`XXXX-XXXX`); type it at the satellite. From then on each request appears in your terminal. See [docs/satellite.md](docs/satellite.md) for all options.
+The satellite registers a pairing request. Ask the agent to check `list_pairing_requests`, confirm the name, call `request_pairing("devbox")` and tell you the password (`XXXX-XXXX`); type it at the satellite. The entire pairing must finish within two minutes by default (server option `--pairing-timeout`, seconds). If it expires, restart the satellite. Requests are unverified until the OTP exchange, so confirm the name with the user. Existing satellite scripts must be downloaded again for this pairing protocol. See [docs/satellite.md](docs/satellite.md) for all options.
 
 ## Terminal test mode
 
-Run `.venv/bin/groundcontrol --terminal` to start the relay and a local console without an MCP endpoint. Enter `help` for commands. For example, enter `pair devbox`, start the satellite as above and type in the displayed password, then use `list`, `info devbox`, or `exec devbox echo hello`. `exec` and `shell` prompt for a reason; the satellite's usual policy and local approval still apply. Use `status ID` or `cancel ID` for a pending request, `end devbox` to end a session, and `quit` to stop the server. If the satellite runs on another machine, set `--host` and use a reachable relay URL over HTTPS or a tunnel.
+Run `.venv/bin/groundcontrol --terminal` to start the relay and a local console without an MCP endpoint. Enter `help` for commands. Start the satellite as above, enter `pairings` to see its request, then `pair devbox` and type the displayed password at the satellite. Use `list`, `info devbox`, or `exec devbox echo hello` after pairing. `exec` and `shell` prompt for a reason; the satellite's usual policy and local approval still apply. Use `status ID` or `cancel ID` for a pending request, `end devbox` to end a session, and `quit` to stop the server. If the satellite runs on another machine, set `--host` and use a reachable relay URL over HTTPS or a tunnel.
 
 ## Docker
 
@@ -60,9 +60,9 @@ Set `GC_MCP_TOKEN` in the host environment before running this example to protec
 
 ## MCP interface
 
-Tools: `request_pairing`, `list_satellites`, `satellite_info`, `exec`, `shell`, `exec_status`, `cancel`, `read_file`, `write_file`, `list_dir`, `session_log`, `end_session`, `install_instructions`. The verbs that touch the machine require a short `reason` (max 200 characters) that the user sees labelled as the agent's claim.
+Tools: `list_pairing_requests`, `request_pairing`, `list_satellites`, `satellite_info`, `get_policy`, `exec`, `shell`, `exec_status`, `cancel`, `read_file`, `write_file`, `list_dir`, `session_log`, `end_session`, `install_instructions`. The verbs that touch the machine require a short `reason` (max 200 characters) that the user sees labelled as the agent's claim. After pairing, `get_policy` automatically shares the effective rules and mode, but not the policy file; local decisions remain authoritative. `satellite_info` exposes a private temporary directory that is usable alongside the workdir only for the session and is removed on normal shutdown.
 
-Resources: `groundcontrol://satellites`, `groundcontrol://satellites/{name}`, `groundcontrol://sessions/{name}/log`, `groundcontrol://install`.
+Resources: `groundcontrol://pairing-requests`, `groundcontrol://satellites`, `groundcontrol://satellites/{name}`, `groundcontrol://sessions/{name}/log`, `groundcontrol://install`.
 
 ## Layout
 

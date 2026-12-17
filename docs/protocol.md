@@ -21,16 +21,31 @@ Status: implemented by `satellite/satellite.py` and `server/groundcontrol/`. Whe
 
 ## 3. Pairing and key derivation
 
-OTP: 8 characters from Crockford base32 (excluding `I L O U`), displayed as `XXXX-XXXX` (40 bits). Valid 5 minutes, single use, bound to the satellite name, created by the MCP tool `request_pairing(name)`. Input is case-insensitive and ignores the hyphen.
+The satellite first sends `POST /v1/pair/register` with `{v, name, registration_id}`. It generates
+`registration_id` as a random, unguessable URL-safe token and keeps it private; it is not shown to
+agents. The reply is `{v, expires_in_s}`. Registration and name are unauthenticated: the agent must
+confirm the name with the user. A second registration for the same name is rejected; retrying with
+the same token is idempotent and does not extend the deadline. The server bounds pending requests.
+The satellite may withdraw a request using `POST /v1/pair/cancel` with the same fields.
+
+The agent sees pending requests using `list_pairing_requests` or the
+`groundcontrol://pairing-requests` resource, then calls `request_pairing(name)`. The OTP has 8
+Crockford base32 characters (excluding `I L O U`), displayed as `XXXX-XXXX` (40 bits). It is single
+use, bound to the satellite name, and case-insensitive with hyphens ignored. The registration and OTP
+share one deadline, default 120 seconds from registration (`--pairing-timeout`, `GC_PAIRING_TIMEOUT`);
+generating or requesting the OTP again does not extend it. After expiry the satellite exits and must
+be restarted. Repeated requests return the same OTP and cannot reset the failure counter.
+This satellite-first flow requires an updated satellite script; older scripts cannot pair.
 
 ```
 PRK = scrypt(OTP, salt = "gc1|" + name, n = 2^14, r = 8, p = 1, dklen = 32)   # hashlib.scrypt
 ```
 
-1. Satellite sends `POST /v1/pair` with `{v, name, cnonce, info{os,user,workdir,pyver,caps[]}, proof}`:
+1. Satellite sends `POST /v1/pair` with `{v, name, registration_id, cnonce, info{os,user,workdir,temp_dir,pyver,caps[]}, proof}`:
    - `cnonce`: 16 random bytes, base64
    - `proof = base64(HMAC(PRK, "pair" | name | cnonce))`
    - `info.ttl_s`: the session lifetime the human chose (`0` = no limit); `info.mode` and `info.version` are informational
+   - `info.temp_dir`: the private session temporary directory, allowed alongside `workdir` and removed on normal shutdown
    - in every `HMAC(K, a | b | c)`, `|` is the literal byte `0x7c` between the parts, and nonces are used in their transmitted base64 text form
 2. The relay checks that an unexpired, unused OTP exists for `name` and verifies `proof`. On success it burns the OTP and replies `{v, session, snonce, ttl, sproof}` (`ttl` in seconds, `0` = no limit):
    - `sproof = base64(HMAC(PRK, "srv" | cnonce | snonce))`
@@ -45,7 +60,7 @@ fingerprint = first 6 hex digits of SHA256(K_s2r | K_r2s)
 4. Both sides display the fingerprint, and the agent can show it so the user can compare.
 5. A wrong proof increments the attempt counter for that OTP. After 3 failures the OTP is invalidated (`429`).
 
-Known limit: someone who captures the `pair` message (it travels inside the tunnel) can try OTPs offline. scrypt makes each guess costly, but 40 bits is not unbreakable for a well-resourced attacker, which is why the tunnel is required and the OTP lives only 5 minutes.
+Known limit: someone who captures the `pair` message (it travels inside the tunnel) can try OTPs offline. scrypt makes each guess costly, but 40 bits is not unbreakable for a well-resourced attacker, which is why HTTPS or a trusted tunnel is required. Registrations can be spoofed or consume pending-request capacity; they do not establish trust.
 
 ## 4. Message authentication
 
@@ -68,6 +83,8 @@ All bodies are JSON with `"v": 1`.
 
 | Route | Request body | Response |
 |---|---|---|
+| `POST /v1/pair/register` | `{name, registration_id}` | `200 {v, expires_in_s}` or `409` name in use |
+| `POST /v1/pair/cancel` | `{name, registration_id}` | `200` or `404` no matching request |
 | `POST /v1/pair` | see section 3 | `200` session data |
 | `POST /v1/poll` | `{ack}`: highest relay `mseq` handled | `200 {messages:[...]}` when work is waiting, else `204` after about 25 s |
 | `POST /v1/event` | `{id, kind, ...}` | `200` |
@@ -78,7 +95,7 @@ Relay messages are redelivered until acknowledged through `ack`, so a lost respo
 
 ## 6. Relay messages (agent requests)
 
-Each has `id` (request id), `mseq` (strictly increasing per session) and `type`. The verbs `exec`, `shell`, `read_file`, `write_file` and `list_dir` also carry `reason`: a short plain-text justification written by the agent (required, at most 200 characters; the relay strips control characters and ANSI escapes and truncates with an ellipsis, and the satellite sanitises it again). The satellite shows it clearly labelled as the agent's unverified claim, next to the verbatim command, and **never uses it for policy decisions**.
+Each has `id` (request id), `mseq` (strictly increasing per session) and `type`. The verbs `exec`, `shell`, `read_file`, `write_file`, `list_dir` and `get_policy` also carry `reason`: a short plain-text justification written by the agent (required, at most 200 characters; the relay strips control characters and ANSI escapes and truncates with an ellipsis, and the satellite sanitises it again). The satellite shows it clearly labelled as the agent's unverified claim, next to the verbatim command where applicable, and **never uses it for policy decisions**.
 
 | `type` | Fields |
 |---|---|
@@ -87,6 +104,7 @@ Each has `id` (request id), `mseq` (strictly increasing per session) and `type`.
 | `read_file` | `path`, `offset`, `max_bytes`, `reason` |
 | `write_file` | `path`, `content_b64`, `create_dirs`, `reason` (decoded size at most 180 KB; the diff is shown locally before approval) |
 | `list_dir` | `path`, `reason` |
+| `get_policy` | `reason`; automatically shares parsed effective rules and mode, not the policy file |
 | `cancel` | `target` (request id); does not count as the in-flight request |
 | `end` | `reason`: the satellite says goodbye, ends the session and **exits** |
 
@@ -96,7 +114,7 @@ Each has `id` (request id), `mseq` (strictly increasing per session) and `type`.
 - `approved`, or `denied{reason, by}` with `by` one of `policy`, `user`, `timeout` (nobody answered), `agent`, `session`.
 - `output{stream:"stdout"|"stderr", n, data_b64}`: chunks of at most 64 KB (the reference satellite sends 32 KB, so the base64 body stays below 64 KB), `n` increasing per request. `read_file` streams the file content the same way on `stdout`.
 - `exit{code, signal, total_bytes, truncated, timed_out, cancelled, duration_s}`. `code` is `null` when a signal ended the process; `total_bytes` counts everything the process wrote, `truncated` says the 1 MB cap cut the output.
-- `result{...}`: answer to file verbs (`read_file`: `size, offset, bytes, truncated`; `write_file`: `path, bytes, created`; `list_dir`: `path, entries[{name,type,size,mtime}], truncated`).
+- `result{...}`: answer to file verbs (`read_file`: `size, offset, bytes, truncated`; `write_file`: `path, bytes, created`; `list_dir`: `path, entries[{name,type,size,mtime}], truncated`) or `get_policy` (`policy` with mode and effective rules).
 - `error{message[, cancelled]}`: for example path outside the workdir, or a request cancelled before it ran.
 - `extend{expires_in_s}` (id `session`): the human extended the session locally; the relay moves its deadline. Only the satellite can do this.
 
@@ -110,7 +128,7 @@ Each has `id` (request id), `mseq` (strictly increasing per session) and `type`.
 
 ## 9. HTTP status codes
 
-`200` ok, `204` nothing to do, `400` malformed or unsupported `v`, `401` bad MAC or proof, `404` unknown session or route, `409` bad sequence, `410` session ended, `413` too large, `429` pairing attempts exhausted.
+`200` ok, `204` nothing to do, `400` malformed or unsupported `v`, `401` bad MAC or proof, `404` unknown session, pairing or route, `409` bad sequence, name in use or OTP not yet issued, `410` session ended, `413` too large, `429` pairing attempts exhausted, `503` pairing-request capacity reached.
 
 ## 10. Open details
 
