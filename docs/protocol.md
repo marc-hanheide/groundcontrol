@@ -1,5 +1,6 @@
 # HTTP protocol v1
 
+Status: implemented by `satellite/satellite.py` and `server/groundcontrol/`. Where the implementation settled a detail the first draft left open, it is written down here.
 
 
 ## 1. Principles
@@ -20,16 +21,33 @@
 
 ## 3. Pairing and key derivation
 
-OTP: 8 characters from Crockford base32 (excluding `I L O U`), displayed as `XXXX-XXXX` (40 bits). Valid 5 minutes, single use, bound to the satellite name, created by the MCP tool `request_pairing(name)`. Input is case-insensitive and ignores the hyphen.
+The satellite first sends `POST /v1/pair/register` with `{v, name, registration_id}`. It generates
+`registration_id` as a random, unguessable URL-safe token and keeps it private; it is not shown to
+agents. The reply is `{v, expires_in_s}`. Registration and name are unauthenticated: the agent must
+confirm the name with the user. A second registration for the same name is rejected; retrying with
+the same token is idempotent and does not extend the deadline. The server bounds pending requests.
+The satellite may withdraw a request using `POST /v1/pair/cancel` with the same fields.
+
+The agent sees pending requests using `list_pairing_requests` or the
+`groundcontrol://pairing-requests` resource, then calls `request_pairing(name)`. The OTP has 8
+Crockford base32 characters (excluding `I L O U`), displayed as `XXXX-XXXX` (40 bits). It is single
+use, bound to the satellite name, and case-insensitive with hyphens ignored. The registration and OTP
+share one deadline, default 120 seconds from registration (`--pairing-timeout`, `GC_PAIRING_TIMEOUT`);
+generating or requesting the OTP again does not extend it. After expiry the satellite exits and must
+be restarted. Repeated requests return the same OTP and cannot reset the failure counter.
+This satellite-first flow requires an updated satellite script; older scripts cannot pair.
 
 ```
 PRK = scrypt(OTP, salt = "gc1|" + name, n = 2^14, r = 8, p = 1, dklen = 32)   # hashlib.scrypt
 ```
 
-1. Satellite sends `POST /v1/pair` with `{v, name, cnonce, info{os,user,workdir,pyver,caps[]}, proof}`:
+1. Satellite sends `POST /v1/pair` with `{v, name, registration_id, cnonce, info{os,user,workdir,temp_dir,pyver,caps[]}, proof}`:
    - `cnonce`: 16 random bytes, base64
    - `proof = base64(HMAC(PRK, "pair" | name | cnonce))`
-2. The relay checks that an unexpired, unused OTP exists for `name` and verifies `proof`. On success it burns the OTP and replies `{session, snonce, ttl, sproof}`:
+   - `info.ttl_s`: the session lifetime the human chose (`0` = no limit); `info.mode` and `info.version` are informational
+   - `info.temp_dir`: the private session temporary directory, allowed alongside `workdir` and removed on normal shutdown
+   - in every `HMAC(K, a | b | c)`, `|` is the literal byte `0x7c` between the parts, and nonces are used in their transmitted base64 text form
+2. The relay checks that an unexpired, unused OTP exists for `name` and verifies `proof`. On success it burns the OTP and replies `{v, session, snonce, ttl, sproof}` (`ttl` in seconds, `0` = no limit):
    - `sproof = base64(HMAC(PRK, "srv" | cnonce | snonce))`
 3. The satellite verifies `sproof`. Both sides derive two directional keys and a fingerprint:
 
@@ -42,7 +60,7 @@ fingerprint = first 6 hex digits of SHA256(K_s2r | K_r2s)
 4. Both sides display the fingerprint, and the agent can show it so the user can compare.
 5. A wrong proof increments the attempt counter for that OTP. After 3 failures the OTP is invalidated (`429`).
 
-Known limit: someone who captures the `pair` message (it travels inside the tunnel) can try OTPs offline. scrypt makes each guess costly, but 40 bits is not unbreakable for a well-resourced attacker, which is why the tunnel is required and the OTP lives only 5 minutes.
+Known limit: someone who captures the `pair` message (it travels inside the tunnel) can try OTPs offline. scrypt makes each guess costly, but 40 bits is not unbreakable for a well-resourced attacker, which is why HTTPS or a trusted tunnel is required. Registrations can be spoofed or consume pending-request capacity; they do not establish trust.
 
 ## 4. Message authentication
 
@@ -54,9 +72,10 @@ Every request after `pair` carries headers:
 | `X-GC-Seq` | per-direction counter |
 | `X-GC-Mac` | `base64(HMAC(K, "gc1\n" + session + "\n" + seq + "\n" + METHOD + " " + api_path + "\n" + body_bytes))` |
 
-- Satellite requests use `K_s2r`. The sequence number grows by 1 per HTTP request. The relay accepts `seq == last + 1`, or a repeat of `last` with an identical body (a retry, answered from cache). Anything else gets `409`.
-- Relay responses carry the same headers, MACed with `K_r2s` with their own counter, and the satellite verifies them. In addition each relay message has its own `mseq` (section 6), so the satellite rejects forged, reordered or replayed commands.
-- A bad MAC gets `401` and the message is ignored.
+- Satellite requests use `K_s2r`. There are **two independent counters**, one for `poll` and one for `event` (which also covers `bye`), because a long poll is outstanding while events are posted and each counter must see its requests in order. Each counter grows by 1 per HTTP request. The relay accepts `seq == last + 1`, or a repeat of `last` with an identical body (a retry). Anything else gets `409`. The route is part of the MAC, so a request cannot be replayed on another route.
+- Relay responses (`200` and `204`, including an empty `204` body) carry the same three headers, MACed with `K_r2s`. The response **echoes the request's `seq`** (instead of a counter of its own) and its MAC label is `STATUS api_path`, for example `200 /v1/poll`, in place of `METHOD api_path`. The satellite verifies session, seq and MAC of every response and stops the session if one fails. Because handlers are idempotent a retry is simply processed again, so no response cache is needed.
+- In addition each relay message has its own `mseq` (section 6): the satellite ignores any message whose `mseq` is not greater than the last one handled, so forged, reordered or replayed commands are rejected.
+- A bad MAC gets `401` and the message is ignored. Error responses (`4xx`) and `410` are not authenticated; the satellite treats `410` as "session ended" and any other error as fatal for that call.
 
 ## 5. Routes
 
@@ -64,6 +83,8 @@ All bodies are JSON with `"v": 1`.
 
 | Route | Request body | Response |
 |---|---|---|
+| `POST /v1/pair/register` | `{name, registration_id}` | `200 {v, expires_in_s}` or `409` name in use |
+| `POST /v1/pair/cancel` | `{name, registration_id}` | `200` or `404` no matching request |
 | `POST /v1/pair` | see section 3 | `200` session data |
 | `POST /v1/poll` | `{ack}`: highest relay `mseq` handled | `200 {messages:[...]}` when work is waiting, else `204` after about 25 s |
 | `POST /v1/event` | `{id, kind, ...}` | `200` |
@@ -74,41 +95,50 @@ Relay messages are redelivered until acknowledged through `ack`, so a lost respo
 
 ## 6. Relay messages (agent requests)
 
-Each has `id` (request id), `mseq` (strictly increasing per session) and `type`:
+Each has `id` (request id), `mseq` (strictly increasing per session) and `type`. The verbs `exec`, `shell`, `read_file`, `write_file`, `list_dir` and `get_policy` also carry `reason`: a short plain-text justification written by the agent (required, at most 200 characters; the relay strips control characters and ANSI escapes and truncates with an ellipsis, and the satellite sanitises it again). The satellite shows it clearly labelled as the agent's unverified claim, next to the verbatim command where applicable, and **never uses it for policy decisions**.
 
 | `type` | Fields |
 |---|---|
-| `exec` | `argv[]`, `cwd`, `timeout_s`, `env{}` |
-| `shell` | `command`, `cwd`, `timeout_s` |
-| `read_file` | `path`, `offset`, `max_bytes` |
-| `write_file` | `path`, `content_b64`, `create_dirs` (the diff is shown locally before approval) |
-| `list_dir` | `path` |
-| `cancel` | `target` (request id) |
+| `exec` | `argv[]`, `cwd`, `timeout_s`, `reason`, `env{}` (not supported: a non-empty `env` is refused) |
+| `shell` | `command`, `cwd`, `timeout_s`, `reason` |
+| `read_file` | `path`, `offset`, `max_bytes`, `reason` |
+| `write_file` | `path`, `content_b64`, `create_dirs`, `reason` (decoded size at most 180 KB; the diff is shown locally before approval) |
+| `list_dir` | `path`, `reason` |
+| `get_policy` | `reason`; automatically shares parsed effective rules and mode, not the policy file |
+| `cancel` | `target` (request id); does not count as the in-flight request |
 | `end` | `reason`: the satellite says goodbye, ends the session and **exits** |
 
 ## 7. Satellite events (`/v1/event`)
 
 - `pending`: the human is being asked.
-- `approved`, or `denied{reason, by:"policy"|"user"}`.
-- `output{stream:"stdout"|"stderr", n, data_b64}`: chunks of at most 64 KB, `n` increasing.
-- `exit{code, signal, total_bytes, truncated}`.
-- `result{...}`: answer to file verbs.
-- `error{message}`: for example path outside the workdir.
+- `approved`, or `denied{reason, by}` with `by` one of `policy`, `user`, `timeout` (nobody answered), `agent`, `session`.
+- `output{stream:"stdout"|"stderr", n, data_b64}`: chunks of at most 64 KB (the reference satellite sends 32 KB, so the base64 body stays below 64 KB), `n` increasing per request. `read_file` streams the file content the same way on `stdout`.
+- `exit{code, signal, total_bytes, truncated, timed_out, cancelled, duration_s}`. `code` is `null` when a signal ended the process; `total_bytes` counts everything the process wrote, `truncated` says the 1 MB cap cut the output.
+- `result{...}`: answer to file verbs (`read_file`: `size, offset, bytes, truncated`; `write_file`: `path, bytes, created`; `list_dir`: `path, entries[{name,type,size,mtime}], truncated`) or `get_policy` (`policy` with mode and effective rules).
+- `error{message[, cancelled]}`: for example path outside the workdir, or a request cancelled before it ran.
+- `extend{expires_in_s}` (id `session`): the human extended the session locally; the relay moves its deadline. Only the satellite can do this.
 
 ## 8. Limits and behaviour
 
 - **One in-flight request** per satellite. A second request while one is running gets `busy` at once (no hidden queue).
 - Body max 256 KB; output cap per request 1 MB; file read cap 1 MB; default timeout 120 s, maximum 1 h.
 - Session TTL (default 2 h) is enforced on both sides and extendable only at the satellite.
-- No poll for 60 s marks the satellite offline; after 10 minutes the session ends.
+- No poll for 60 s marks the satellite offline; after 10 minutes the session ends. A request for an offline satellite is refused at once.
 - Ending: `end` from the relay (MCP tool `end_session`), `bye` from the satellite, TTL expiry, or Ctrl-C at the satellite. The satellite exits in all cases.
 
 ## 9. HTTP status codes
 
-`200` ok, `204` nothing to do, `400` malformed or unsupported `v`, `401` bad MAC or proof, `404` unknown session or route, `409` bad sequence, `410` session ended, `413` too large, `429` pairing attempts exhausted.
+`200` ok, `204` nothing to do, `400` malformed or unsupported `v`, `401` bad MAC or proof, `404` unknown session, pairing or route, `409` bad sequence, name in use or OTP not yet issued, `410` session ended, `413` too large, `429` pairing attempts exhausted, `503` pairing-request capacity reached.
 
 ## 10. Open details
 
-- Exact error body format (`{error, message}` proposed).
-- Retention of cached responses for sequence retries.
-- Whether `env{}` in `exec` is allowed at all (default: deny unless the policy permits).
+Settled by the MVP:
+
+- Error bodies are `{"error": code, "message": text}`.
+- No response cache: handlers are idempotent and the response echoes the request `seq`.
+- `env{}` in `exec` is not supported; the satellite refuses a non-empty `env`.
+
+Still open:
+
+- Per-session rate limiting of pairing attempts across names.
+- Resuming a session after a satellite restart (today a restart needs a new pairing).
