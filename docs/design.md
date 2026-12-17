@@ -32,7 +32,7 @@ target machine                         Groundcontrol (one Python process)
 
 ## Pairing
 
-1. The agent calls the MCP tool `request_pairing(name)`. Groundcontrol returns a one-time password (OTP): at least 8 characters, valid for 5 minutes, single use, bound to the satellite name.
+1. The agent calls the MCP tool `request_pairing(name)`. Groundcontrol returns a one-time password (OTP): 8 characters (`XXXX-XXXX`, Crockford base32), valid for 5 minutes, single use, bound to the satellite name.
 2. The agent tells the user the OTP.
 3. The user starts `satellite.py --relay <url> --name <name>` and types the OTP at the prompt.
 4. The satellite sends a proof derived from the OTP (HMAC over a nonce), never the OTP itself. If it matches, the invite is burned and both sides derive a per-session key from the OTP and both nonces.
@@ -42,7 +42,11 @@ target machine                         Groundcontrol (one Python process)
 
 ## MCP tools
 
-`request_pairing`, `list_satellites`, `satellite_info`, `exec`, `shell`, `exec_status`, `cancel`, `read_file`, `write_file`, `list_dir`, `session_log`, `install_instructions`.
+`request_pairing`, `list_satellites`, `satellite_info`, `exec`, `shell`, `exec_status`, `cancel`, `read_file`, `write_file`, `list_dir`, `session_log`, `end_session` (ends the session and makes the satellite exit), `install_instructions`.
+
+## Serving
+
+One port (default 5467, configurable) with an optional URL prefix. The satellite download is served from the same port. See `docs/protocol.md`.
 
 ## Phases
 
