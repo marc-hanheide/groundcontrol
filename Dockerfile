@@ -5,6 +5,7 @@ COPY pyproject.toml README.md ./
 COPY server/ ./server/
 COPY satellite/satellite.py ./satellite/satellite.py
 RUN pip install --no-cache-dir . && \
+    python -c "from groundcontrol.approver import ASSETS, STATIC; [(STATIC / name).read_bytes() for name, _ in ASSETS.values()]" && \
     useradd --system --no-create-home --uid 10001 groundcontrol && \
     mkdir -p /data && chown 10001 /data && chmod 700 /data
 

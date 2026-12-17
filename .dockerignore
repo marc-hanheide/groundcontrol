@@ -6,6 +6,8 @@ server/*
 !server/groundcontrol/
 server/groundcontrol/*
 !server/groundcontrol/*.py
+!server/groundcontrol/static/
+!server/groundcontrol/static/*
 !satellite/
 satellite/*
 !satellite/satellite.py

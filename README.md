@@ -50,6 +50,9 @@ and a `sha-<commit>` tag on pushes to `main`. Pushes of `v*` tags publish the
 matching image tag and a commit tag. GHCR package visibility is configured
 separately in GitHub; authenticate to pull if the package is private.
 
+The image includes the approval page and its static assets; the build checks that
+all approval assets are readable from the installed package.
+
 ```bash
 docker build -t groundcontrol .
 docker run --rm -p 127.0.0.1:5467:5467 \
