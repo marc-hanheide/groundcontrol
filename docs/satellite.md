@@ -1,0 +1,71 @@
+# Satellite user guide
+
+The satellite is a single Python file (`satellite/satellite.py`, Python 3.9 or later, standard library only). You run it in a terminal on the machine the agent should work on. It makes outbound HTTP requests only (a long poll to the relay), so no ports are opened. Every request from the agent is shown to you and runs only if you approve it.
+
+## Starting
+
+```
+python3 satellite.py --relay https://example.org/groundcontrol --name devbox --workdir ~/project
+```
+
+1. The banner shows the name, relay, transport (`https`, or `http (MAC only)` with a warning if plain http goes to a non-private address), workdir, mode, time left and, once paired, the session fingerprint.
+2. Ask the agent to call `request_pairing("devbox")`. It gives you a one-time password (`XXXX-XXXX`, valid for 5 minutes). Type it at the prompt.
+3. Compare the fingerprint with the one the agent reports, if you wish.
+4. Requests now arrive one at a time. Only one request can be in flight; others get `busy`.
+
+The satellite refuses to start without an interactive terminal on stdin, and refuses to run as root unless you pass `--allow-root`.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--relay URL` | Relay URL including any path prefix (required). |
+| `--name NAME` | Name the agent knows the satellite by. Default: short host name. |
+| `--workdir DIR` | The only directory the agent may touch. Symlinks and `..` are resolved before every check. The config directory is always off limits. |
+| `--ttl DURATION` | Session lifetime: `30m`, `2h`, `1d`; `inf`, `forever` or `0` for no limit. Default `2h`. |
+| `--mode` | `ask` (default), `readonly-auto` (also approves `read_file` and `list_dir` inside the workdir) or `timed-auto` (approves other non-denied requests, never `shell`, for `--auto-for`). |
+| `--auto-for DURATION` | Length of the automatic window in `timed-auto`. Default `15m`. |
+| `--policy FILE` | Policy file. Default `policy.toml` in the config directory. |
+| `--config-dir DIR` | Config, policy and audit directory. Default `~/.groundcontrol` (mode 0700). |
+| `--approval-timeout SECONDS` | Deny a request nobody answered. Default 120. |
+| `--no-color` | Plain output. Also implied by `NO_COLOR` and by non-TTY output. |
+| `--allow-root` | Permit running as root. |
+| `--version`, `--help` | As usual. |
+
+## Lifetime
+
+The session ends after the TTL and the satellite exits. The remaining time is shown in the banner, a warning appears before expiry, and the relay enforces the TTL as well. Extend locally with `/extend 1h` at the idle prompt; the agent cannot extend a session.
+
+## Approval prompt
+
+The command is shown verbatim as the trusted content: argv with unambiguous quoting, the exact shell string, or a unified diff for writes, plus the working directory and user. The agent's brief `reason` is shown separately, labelled `Agent says: ...`. It is limited to 200 characters, stripped of control characters and ANSI escapes, never used for policy decisions, and cannot hide the command.
+
+Answers:
+
+- `y` yes, `n` no (you may add a reason that is returned to the agent)
+- `a` always allow this exact request
+- `p` allow a pattern for this session (`exec` only, matched on argv)
+- `d` deny always
+- `v` view full detail
+
+`shell` requests are never auto-allowed by a pattern. There are no flags or environment variables that bypass approval.
+
+## Policy
+
+`policy.toml` in the config directory (created with a commented default on first run; this replaces the older `~/.satellite`). Rules match on the parsed argv and have an action of `allow`, `ask` or `deny`. See the comments in the generated file for the syntax. Deny wins over ask, and ask over allow.
+
+## Audit log
+
+`~/.groundcontrol/audit/YYYYMMDD-HHMMSS-<name>.jsonl` (directory 0700, files 0600, append-only JSON Lines). Each entry has the timestamp, session, request id, type, verbatim argv, command or path, cwd, the agent's reason, the decision and who made it (user, policy rule, timeout), exit code, output byte counts and duration. Output contents are never logged. Pairing and session start and end (with reason) are logged too.
+
+```
+satellite.py log --last 20
+```
+
+## Idle prompt commands
+
+`/status`, `/extend 1h`, `/log [N]`, `/revoke`, `/help`.
+
+## Limits
+
+Output is sent in chunks of at most 64 KB with a 1 MB cap per request. Exit status: 0 session ended, 1 error, 2 refused to start, 130 Ctrl-C.
