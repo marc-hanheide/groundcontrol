@@ -27,6 +27,8 @@ python3 -m venv .venv && .venv/bin/pip install -e .
 
 Options: `--host` (default `127.0.0.1`), `--port` (default `5467`), `--base-path` (URL prefix, routes also work without it), `--public-url` (used in the install instructions, otherwise taken from `Host` and `X-Forwarded-*`), `--mcp-token` (require `Authorization: Bearer ...` on the MCP endpoint). The MCP endpoint is `<base>/mcp` (streamable HTTP).
 
+Server configuration can also be set with environment variables: `GC_HOST`, `GC_PORT`, `GC_BASE_PATH`, `GC_PUBLIC_URL`, `GC_MCP_TOKEN`, `GC_SATELLITE_FILE`, `GC_POLL_WAIT`, `GC_TOOL_WAIT`, and `GC_LOG_LEVEL`. Command-line options take precedence.
+
 Point your MCP client at it, then ask the agent for `install_instructions`. On the target machine:
 
 ```bash
@@ -36,6 +38,25 @@ python3 satellite.py --relay https://example.org/groundcontrol --name devbox --w
 ```
 
 The agent calls `request_pairing("devbox")` and tells you the password (`XXXX-XXXX`); type it at the satellite. From then on each request appears in your terminal. See [docs/satellite.md](docs/satellite.md) for all options.
+
+## Terminal test mode
+
+Run `.venv/bin/groundcontrol --terminal` to start the relay and a local console without an MCP endpoint. Enter `help` for commands. For example, enter `pair devbox`, start the satellite as above and type in the displayed password, then use `list`, `info devbox`, or `exec devbox echo hello`. `exec` and `shell` prompt for a reason; the satellite's usual policy and local approval still apply. Use `status ID` or `cancel ID` for a pending request, `end devbox` to end a session, and `quit` to stop the server. If the satellite runs on another machine, set `--host` and use a reachable relay URL over HTTPS or a tunnel.
+
+## Docker
+
+The GitHub workflow builds pull requests and publishes `ghcr.io/marc-hanheide/groundcontrol:latest`
+and a `sha-<commit>` tag on pushes to `main`. Pushes of `v*` tags publish the
+matching image tag and a commit tag. GHCR package visibility is configured
+separately in GitHub; authenticate to pull if the package is private.
+
+```bash
+docker build -t groundcontrol .
+docker run --rm -p 127.0.0.1:5467:5467 \
+  -e GC_MCP_TOKEN -e GC_PUBLIC_URL=http://127.0.0.1:5467 groundcontrol
+```
+
+Set `GC_MCP_TOKEN` in the host environment before running this example to protect the MCP endpoint. Without a token, the endpoint is unauthenticated and the server warns on startup. The image listens on `0.0.0.0:5467` inside the container and runs as an unprivileged user. Publish the port only on an appropriate interface, and configure HTTPS or a trusted tunnel for remote access: HMAC does not encrypt traffic. `GC_PUBLIC_URL` must be reachable by the satellite and should include any reverse-proxy prefix. Adjust the published port and `GC_PORT` together if changing the container port. The environment variables listed above configure the image; CLI arguments after the image name override them.
 
 ## MCP interface
 

@@ -13,6 +13,9 @@ target machine                         Groundcontrol (one Python process)
 - MCP server (FastMCP) and relay are one process and one port; the relay is a set of HTTP routes next to the MCP endpoint, with a configurable base path.
 - The satellite uses only the Python standard library (3.9+, Linux and macOS).
 - Transport is HTTP long-polling, so it works through any tunnel or proxy.
+- For manual testing, `groundcontrol --terminal` serves the relay and a local
+  terminal console without exposing an MCP endpoint; satellite policy and
+  local approval still apply.
 
 ## Security model
 

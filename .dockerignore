@@ -1,0 +1,11 @@
+*
+!pyproject.toml
+!README.md
+!server/
+server/*
+!server/groundcontrol/
+server/groundcontrol/*
+!server/groundcontrol/*.py
+!satellite/
+satellite/*
+!satellite/satellite.py

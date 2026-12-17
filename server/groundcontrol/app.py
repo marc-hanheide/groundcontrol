@@ -7,8 +7,10 @@ from typing import List, Optional
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import Route
 
 from . import crypto
 from .hub import (DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_WRITE_BYTES, Busy, Hub, HubError, Req)
@@ -105,7 +107,7 @@ non-private address.
 """
 
 
-def build(config: Config):
+def build(config: Config, *, terminal: bool = False):
     """Return (asgi_app, hub, mcp)."""
     hub = Hub()
     relay = Relay(hub, config.poll_wait, config.satellite_file)
@@ -122,11 +124,12 @@ def build(config: Config):
                       "not listed, call request_pairing and give the user the one-time password."))
 
     # -- relay routes, with and without the URL prefix -------------------------------------------
+    relay_routes = (("/v1/pair", relay.pair, "POST"), ("/v1/poll", relay.poll, "POST"),
+                    ("/v1/event", relay.event, "POST"), ("/v1/bye", relay.bye, "POST"),
+                    ("/satellite.py", relay.satellite_py, "GET"),
+                    ("/satellite.py.sha256", relay.satellite_sha, "GET"))
     for prefix in sorted({"", base}):
-        for api, handler, method in (("/v1/pair", relay.pair, "POST"), ("/v1/poll", relay.poll, "POST"),
-                                     ("/v1/event", relay.event, "POST"), ("/v1/bye", relay.bye, "POST"),
-                                     ("/satellite.py", relay.satellite_py, "GET"),
-                                     ("/satellite.py.sha256", relay.satellite_sha, "GET")):
+        for api, handler, method in relay_routes:
             mcp.custom_route(prefix + api, [method])(handler)
 
     # -- helpers -----------------------------------------------------------------------------------
@@ -345,12 +348,21 @@ def build(config: Config):
         """Install instructions (same text as the install_instructions tool)."""
         return install_text(public_url(), relay.sha256())
 
+    if terminal:
+        app = Starlette(routes=[Route(prefix + api, endpoint=handler, methods=[method])
+                                for prefix in sorted({"", base}) for api, handler, method in relay_routes])
+        app.state.terminal_tools = {
+            "request_pairing": request_pairing, "list_satellites": list_satellites,
+            "satellite_info": satellite_info, "exec": exec, "shell": shell,
+            "exec_status": exec_status, "cancel": cancel, "end_session": end_session,
+        }
+        return app, hub, mcp
+
     app = mcp.streamable_http_app()
     # A reverse proxy may strip the prefix: serve the MCP endpoint at /mcp as well.
     if base:
         for route in list(app.router.routes):
             if getattr(route, "path", None) == mcp_path:
-                from starlette.routing import Route
                 app.router.routes.append(Route("/mcp", endpoint=route.endpoint, methods=list(route.methods or [])))
     if config.mcp_token:
         app.add_middleware(_TokenMiddleware, token=config.mcp_token, paths=(mcp_path, "/mcp"))
